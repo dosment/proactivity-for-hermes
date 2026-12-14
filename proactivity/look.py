@@ -360,8 +360,15 @@ class LookEngine:
                 self.state.record_source_failure(name, error_class, code)
 
     def _held_counts_by_source(self) -> dict[str, int]:
+        """Held rows still waiting per source. Rows past the hard age
+        cap are left out: this look's held plan expires them, so a
+        notice must not promise they will be checked again."""
         counts: dict[str, int] = {}
+        now = time.time()
         for row in self.state.list_held():
+            if now - float(row["created_ts"]) \
+                    >= source_health.HELD_MAX_AGE_SECONDS:
+                continue
             sources = {d.get("source") for d in row["payload"].get("items", [])
                        if isinstance(d, dict)}
             for src in sources:

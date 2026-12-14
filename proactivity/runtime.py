@@ -622,6 +622,7 @@ class PluginRuntime:
                 "held": int(entry.get("held", 0)),
                 "blocked_topics": entry.get("blocked_topics", []),
                 "capped_by_level": int(entry.get("capped_by_level", 0)),
+                "health_notices": entry.get("health_notices", []),
             }
             timeline.append(item)
             parts = []
@@ -635,6 +636,10 @@ class PluginRuntime:
                 parts.append("decisions: " + "; ".join(
                     f"#{d['id']} {d['summary']} ({d['status']})"
                     for d in dec_items))
+            if item["health_notices"]:
+                parts.append("source health: " + "; ".join(
+                    h.removeprefix("Source health: ")
+                    for h in item["health_notices"]))
             counts = []
             if item["dropped"]:
                 counts.append(f"{item['dropped']} dropped")
