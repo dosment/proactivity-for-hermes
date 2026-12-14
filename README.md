@@ -13,11 +13,14 @@ each look (what matters, what to prepare, what to leave alone).
 ## What it does
 
 - **Scheduled looks & look-ahead.** Morning, afternoon, and evening
-  passes over your calendar, email, tasks, and optional MCP/plugin
-  connectors (times and look-ahead horizons configurable). Each look
-  briefs both `changed` items since the last watermark and `upcoming`
-  events or due tasks inside the look-ahead window, deduped per
-  occurrence. A look that finds nothing sends nothing.
+  passes over your calendar, email, tasks, native Slack and HubSpot
+  adapters, and optional MCP/plugin connectors (times and look-ahead
+  horizons configurable). Each look briefs both `changed` items since
+  the last watermark and `upcoming` events or due tasks inside the
+  look-ahead window, deduped per occurrence. Prepared briefs and drafts
+  are materialized to `<data_dir>/artifacts/` with an inline preview
+  (~500 chars) plus path in the delivered message. A look that finds
+  nothing sends nothing.
 - **Optional urgent lane.** When `urgent.enabled` is turned on in
   `config.json`, a monitor-gated `proactivity-urgent-sweep` checks for
   time-critical items between scheduled looks without consuming
@@ -28,16 +31,20 @@ each look (what matters, what to prepare, what to leave alone).
   per-item feedback (`handled`, `not_useful`, `never`), `#<id>`
   decision handles, and a plain-language activity log
   (`/proactivity log [today|week]`, `/proactivity permits`).
-- **Quiet look-back.** When a session ends, a delayed pass (default 30
-  minutes later) reviews the conversation for carry-forwards: open
-  loops, promises, things worth watching. Look-back candidates cite
-  the conversation they came from; they are notes about what was
-  said, and are the one kind of candidate that is not source-verified
-  (a conversation is not a source that can be re-polled), and are
-  explicitly labelled `From our conversation (unverified):` in delivered
-  messages. A lightweight cron monitor script in
-  `<HERMES_HOME>/scripts/` skips idle 15-minute sweep ticks without
-  waking an LLM session.
+- **Quiet look-back & memory carry-over.** When a session ends, a
+  delayed pass (default 30 minutes later) reviews the conversation for
+  carry-forwards: open loops, promises, things worth watching, and
+  explicitly stated facts/preferences worth saving (`save_memory`,
+  which parks for approval by default and can be opted into via
+  `/proactivity permit save_memory`). Look-back candidates cite the
+  conversation they came from; they are notes about what was said, are
+  the one kind of candidate that is not source-verified (a conversation
+  is not a source that can be re-polled), and are explicitly labelled
+  `From our conversation (unverified):` in delivered messages. A
+  lightweight cron monitor script in `<HERMES_HOME>/scripts/` skips
+  idle 15-minute sweep ticks without waking an LLM session. The bundled
+  skill also guides quiet **in-turn proactivity** during normal chat
+  under the same permissions rules.
 - **Check against now.** Every source-backed candidate is re-verified
   against its source at delivery time. Changed facts are rebuilt once
   (in a scheduled look, the session resubmits them once from the fresh
@@ -148,7 +155,7 @@ directory to override defaults:
 - `held_max_attempts`: how many looks re-verify a held candidate
   before it expires (default 3).
 - Secrets are never written to the config file. Adapters read them
-  from the environment variable named by `password_env`.
+  from the environment variable named by `password_env` or `token_env`.
 - The local tasks adapter is always on and needs no config. Tasks
   live in `tasks.json` in the data directory, and the agent can add
   to it with the `proactivity_upsert_task` tool.
@@ -175,42 +182,6 @@ directory to override defaults:
           - google-calendar
           - gmail
   ```
-
-- **Native Slack (`adapters.slack`, bot token):** Reuses Hermes's
-  `SLACK_BOT_TOKEN` (`xoxb-...`) by default (`token_env`). Watches
-  channels the bot has been invited to (`channels: ["C0123456789"]`),
-  walks active thread replies (`include_threads: true`), optionally
-  discovers bot DMs (`include_bot_dms: false`), and filters bot/join
-  noise. Required bot scopes: `channels:history`, `groups:history`
-  (private channels), optional `im:history` and `users:read`. Note: a
-  bot token sees only channels the bot is in and DMs with the bot, not
-  personal coworker DMs.
-- **Native HubSpot (`adapters.hubspot`, service key):** Uses a HubSpot
-  Private App access token from `HUBSPOT_ACCESS_TOKEN` (`token_env`).
-  Watches `objects` (`["deals", "tasks"]`, optional `"tickets"`),
-  filters by optional `owner_id`, feeds approaching deal close dates
-  and open HubSpot tasks into look-ahead (`upcoming()`), and excludes
-  `closed_deal_stages` (`["closedwon", "closedlost"]`).
-- **Urgent lane (`urgent.enabled: true`):** `proactivity-urgent-monitor.py`
-  fingerprints `tasks.json`, IMAP (`STATUS UIDVALIDITY UIDNEXT`),
-  CalDAV (`PROPFIND getctag/getetag`), HubSpot (`limit=1` descending
-  `hs_lastmodifieddate`), and gateway-refreshed `source_fingerprints` in
-  `state.db` (covering Slack and MCP/tool connectors). Because Hermes
-  always strips Tier-1 secrets like `SLACK_BOT_TOKEN` (and `EMAIL_PASSWORD`)
-  from child subprocesses even if listed in `terminal.env_passthrough`,
-  `SlackAdapter` automatically refreshes its channel-head fingerprint
-  in-process on the gateway daemon thread — no `env_passthrough` entry is
-  needed for `SLACK_BOT_TOKEN`. For non-Tier-1 remote secrets
-  (`PROACTIVITY_CALDAV_PASSWORD`, `PROACTIVITY_IMAP_PASSWORD`,
-  `HUBSPOT_ACCESS_TOKEN`), add them to `terminal.env_passthrough` in
-  `~/.hermes/config.yaml` on multi-profile setups (run
-  `/proactivity status` to see exact variable names, per-source urgent
-  coverage, and estimated calls per look).
-- **Timezone (`timezone`):** Optional IANA zone name (e.g.
-  `"America/Chicago"`). Defaults to the host's local timezone for
-  interpreting date-only due dates (`YYYY-MM-DD`), all-day `VALUE=DATE`
-  calendar events, and floating times in look-ahead windows, and pins
-  the plugin's Hermes cron jobs to that timezone when set.
 
   Example `config.json` snippets for Google Calendar and Gmail via MCP:
 
@@ -258,6 +229,42 @@ directory to override defaults:
   }
   ```
 
+- **Native Slack (`adapters.slack`, bot token):** Reuses Hermes's
+  `SLACK_BOT_TOKEN` (`xoxb-...`) by default (`token_env`). Watches
+  channels the bot has been invited to (`channels: ["C0123456789"]`),
+  walks active thread replies (`include_threads: true`), optionally
+  discovers bot DMs (`include_bot_dms: false`), and filters bot/join
+  noise. Required bot scopes: `channels:history`, `groups:history`
+  (private channels), optional `im:history` and `users:read`. Note: a
+  bot token sees only channels the bot is in and DMs with the bot, not
+  personal coworker DMs.
+- **Native HubSpot (`adapters.hubspot`, service key):** Uses a HubSpot
+  Private App access token from `HUBSPOT_ACCESS_TOKEN` (`token_env`).
+  Watches `objects` (`["deals", "tasks"]`, optional `"tickets"`),
+  filters by optional `owner_id`, feeds approaching deal close dates
+  and open HubSpot tasks into look-ahead (`upcoming()`), and excludes
+  `closed_deal_stages` (`["closedwon", "closedlost"]`).
+- **Urgent lane (`urgent.enabled: true`):** `proactivity-urgent-monitor.py`
+  fingerprints `tasks.json`, IMAP (`STATUS UIDVALIDITY UIDNEXT`),
+  CalDAV (`PROPFIND getctag/getetag`), HubSpot (`limit=1` descending
+  `hs_lastmodifieddate`), and gateway-refreshed `source_fingerprints` in
+  `state.db` (covering Slack and MCP/tool connectors). Because Hermes
+  always strips Tier-1 secrets like `SLACK_BOT_TOKEN` (and `EMAIL_PASSWORD`)
+  from child subprocesses even if listed in `terminal.env_passthrough`,
+  `SlackAdapter` automatically refreshes its channel-head fingerprint
+  in-process on the gateway daemon thread — no `env_passthrough` entry is
+  needed for `SLACK_BOT_TOKEN`. For non-Tier-1 remote secrets
+  (`PROACTIVITY_CALDAV_PASSWORD`, `PROACTIVITY_IMAP_PASSWORD`,
+  `HUBSPOT_ACCESS_TOKEN`), add them to `terminal.env_passthrough` in
+  `~/.hermes/config.yaml` on multi-profile setups (run
+  `/proactivity status` to see exact variable names, per-source urgent
+  coverage, and estimated calls per look).
+- **Timezone (`timezone`):** Optional IANA zone name (e.g.
+  `"America/Chicago"`). Defaults to the host's local timezone for
+  interpreting date-only due dates (`YYYY-MM-DD`), all-day `VALUE=DATE`
+  calendar events, and floating times in look-ahead windows, and pins
+  the plugin's Hermes cron jobs to that timezone when set.
+
 ## Steering it in conversation
 
 - `/proactivity status`, `/proactivity pending`, `/proactivity decide`
@@ -283,13 +290,15 @@ python3 -m unittest discover -s tests -t .
 ```
 
 195 tests, all passing. The suite covers dedupe and watermark
-advance, both gates, pending action resume, all three adapters (with
-fakes for IMAP and CalDAV), delivery routing and retry, a
-registration smoke test against a fake Hermes context, and a
-regression file (`tests/test_review_fixes.py`) with one or more tests
-per issue from the 2026-12-14 external review, including threaded
-state access and an import test that loads the plugin the way Hermes'
-loader does.
+advance, both gates, pending action resume and atomic claims, all five
+native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
+connectors, look-ahead, urgent monitoring, volume dial and quiet hours,
+prepared-work artifacts and previews, `save_memory`, delivery routing
+and retry, a registration smoke test against a fake Hermes context, and
+regression suites (`tests/test_review_fixes.py`, `tests/test_v2_features.py`,
+`tests/test_connectors.py`, `tests/test_issue_50.py`) including threaded
+state access, `HERMES_HOME` isolation, and Hermes-style package import
+loading.
 
 Design notes and the assumptions made where the Hermes plugin surface
 is underdocumented live in `DECISIONS.md`. For adding new sources (via
