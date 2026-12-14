@@ -240,6 +240,13 @@ class PreparedArtifactsTests(unittest.TestCase):
                 self.assertIn("Milestone A", art.read_text(encoding="utf-8"))
                 self.assertIn(f"[artifact: {art}]", rep.text)
                 self.assertIn(f"[artifact: {art}]", rep.final_response)
+                # Issue #52: inline preview appears in delivered text
+                self.assertIn("Preview:", rep.text)
+                self.assertIn("Milestone A", rep.text)
+                self.assertIn("Milestone B", rep.final_response)
+                self.assertEqual(
+                    rep.artifacts[0]["preview"],
+                    "# Q4 Kickoff\n\n- Milestone A\n- Milestone B")
             finally:
                 state.close()
 
@@ -272,6 +279,35 @@ class PreparedArtifactsTests(unittest.TestCase):
                 final = engine.finalize_report(rep.report_id)
                 self.assertIn("Done: Drafted kickoff memo", final["final_response"])
                 self.assertIn(f"[artifact: {art}]", final["final_response"])
+                self.assertIn("Preview:", final["final_response"])
+                self.assertIn("Prepared body text.", final["final_response"])
+            finally:
+                state.close()
+
+    def test_long_artifact_preview_is_truncated_with_ellipsis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state, engine, _ = self._make_engine(base)
+            try:
+                long_body = "Section " + ("x" * 700) + " TAIL_MARKER"
+                brief = engine.collect_brief("morning")
+                rep = engine.submit_candidates(
+                    "morning",
+                    [{
+                        "kind": "prepared",
+                        "summary": "Long research brief",
+                        "detail": long_body,
+                        "evidence": [{"source": "fake", "source_id": "t1"}],
+                    }],
+                    brief_id=brief["brief_id"],
+                    delivery_mode="final_response",
+                )
+                art = Path(rep.artifacts[0]["path"])
+                # Full text is on disk; inline preview is capped (~500 chars)
+                self.assertIn("TAIL_MARKER", art.read_text(encoding="utf-8"))
+                self.assertNotIn("TAIL_MARKER", rep.final_response)
+                self.assertIn("…", rep.final_response)
+                self.assertLessEqual(len(rep.artifacts[0]["preview"]), 501)
             finally:
                 state.close()
 
@@ -327,6 +363,8 @@ class SkillGuidanceTests(unittest.TestCase):
         text = skill_path().read_text(encoding="utf-8")
         self.assertIn("## In-turn proactivity", text)
         self.assertIn("save_memory", text)
+        self.assertIn("actually stated", text)
+        self.assertIn("do\nnot propose inferences", text)
         self.assertIn("artifacts/", text)
 
 

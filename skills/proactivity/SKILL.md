@@ -106,10 +106,11 @@ If the conversation surfaced a durable fact, decision, or preference
 worth remembering across future looks (not a goal, e.g. "We chose
 Vendor B for Q2" or "Alex moved to the Austin office"), propose it with
 `action: {"category": "save_memory", "description": "Remember: ...", "content": "..."}`.
-`save_memory` parks for approval by default (and may be opted into
-automatic execution via `/proactivity permit save_memory`); once
-approved or permitted, write it using Hermes's built-in `memory` tool
-and mark the action `done`.
+Only propose memories the user actually stated in the conversation; do
+not propose inferences, however confident. `save_memory` parks for
+approval by default (and may be opted into automatic execution via
+`/proactivity permit save_memory`); once approved or permitted, write it
+using Hermes's built-in `memory` tool and mark the action `done`.
 
 Look-back candidates cite the conversation in the `session_id` field
 and carry no `evidence`. They are delivered labelled
@@ -162,8 +163,9 @@ Each candidate is a JSON object:
   For `prepared` candidates (or actions carrying drafted text/briefings),
   put the full prepared content in `detail` or `action.content`: the
   plugin writes it to `<data_dir>/artifacts/<report_id>-<slug>.md` and
-  includes the artifact path in the delivered message so the user
-  receives the prepared work, not just a one-line summary.
+  includes an inline preview (~500 chars) plus the artifact path in the
+  delivered message so the user receives the prepared work even on
+  mobile/gateway channels, not just a one-line summary.
   A category outside the vocabulary parks. If the real action is
   consequential, name the consequential category; labelling a send as
   something benign does not make it run, and the plugin parks actions

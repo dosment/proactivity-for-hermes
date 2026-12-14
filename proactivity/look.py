@@ -482,13 +482,33 @@ class LookEngine:
             return cand.detail.strip()
         return ""
 
+    _ARTIFACT_PREVIEW_CHARS = 500
+
+    @classmethod
+    def _artifact_preview(cls, body: str) -> str:
+        text = str(body or "").strip()
+        if not text:
+            return ""
+        if len(text) > cls._ARTIFACT_PREVIEW_CHARS:
+            text = text[:cls._ARTIFACT_PREVIEW_CHARS].rstrip() + "…"
+        return text
+
+    @staticmethod
+    def _format_preview_block(preview: str) -> str:
+        if not preview:
+            return ""
+        indented = "\n".join(
+            f"  {ln}" if ln else "" for ln in preview.splitlines()
+        )
+        return f"\n  Preview:\n{indented}"
+
     def _write_artifact(self, report_id: str, index: int,
-                        cand: Candidate) -> Optional[Path]:
+                        cand: Candidate) -> tuple[Optional[Path], str]:
         if self.artifacts_dir is None:
-            return None
+            return None, ""
         body = self._artifact_content(cand)
         if not body:
-            return None
+            return None, ""
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
         slug = re.sub(r"[^a-z0-9]+", "-", cand.summary.lower()).strip("-")[:40]
         filename = f"{report_id}-{index}-{slug or 'artifact'}.md"
@@ -506,7 +526,7 @@ class LookEngine:
             except OSError:
                 pass
             raise
-        return target
+        return target, self._artifact_preview(body)
 
     # -- shared tail ------------------------------------------------------------
 
@@ -651,13 +671,16 @@ class LookEngine:
         decision_pids: dict[int, Optional[int]] = {}
         newly_created_pids: list[int] = []
         artifact_paths: dict[int, Path] = {}
+        artifact_previews: dict[int, str] = {}
         created_artifacts: list[Path] = []
         if not dry:
             for idx, verdict in enumerate(verdicts):
                 cand = verdict.candidate
-                art_path = self._write_artifact(report.report_id, idx + 1, cand)
+                art_path, art_preview = self._write_artifact(
+                    report.report_id, idx + 1, cand)
                 if art_path is not None:
                     artifact_paths[idx] = art_path
+                    artifact_previews[idx] = art_preview
                     created_artifacts.append(art_path)
                 if verdict.verdict != "execute" and cand.action:
                     category = normalize_category(
@@ -687,7 +710,11 @@ class LookEngine:
         for idx, verdict in enumerate(verdicts):
             cand = verdict.candidate
             art_path = artifact_paths.get(idx)
-            art_suffix = f" [artifact: {art_path}]" if art_path is not None else ""
+            art_preview = artifact_previews.get(idx, "")
+            art_suffix = (
+                f" [artifact: {art_path}]{self._format_preview_block(art_preview)}"
+                if art_path is not None else ""
+            )
             if verdict.verdict == "execute":
                 if cand.action:
                     if executor is not None:
@@ -715,6 +742,7 @@ class LookEngine:
                             "summary": cand.summary,
                             "verified": verdict.verified,
                             "artifact_path": str(art_path) if art_path else None,
+                            "artifact_preview": art_preview or None,
                         }
                         execute_verdicts.append((verdict, entry))
                         report_entries.append(entry)
@@ -788,7 +816,11 @@ class LookEngine:
 
         report.delivered = delivered_summaries
         report.artifacts = [
-            {"summary": verdicts[idx].candidate.summary, "path": str(path)}
+            {
+                "summary": verdicts[idx].candidate.summary,
+                "path": str(path),
+                "preview": artifact_previews.get(idx, ""),
+            }
             for idx, path in sorted(artifact_paths.items())
         ]
 
@@ -915,7 +947,10 @@ class LookEngine:
                             "(permitted category; not confirmed done)")
                 art = entry.get("artifact_path")
                 if art:
-                    line += f" [artifact: {art}]"
+                    line += (
+                        f" [artifact: {art}]"
+                        f"{self._format_preview_block(str(entry.get('artifact_preview') or ''))}"
+                    )
                 lines.append(_format_line(line, verified))
             else:
                 lines.append(str(entry.get("text", "")))
