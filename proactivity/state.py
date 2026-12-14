@@ -10,6 +10,9 @@ Tables:
                    time; retried by later looks, then expired
   briefs         persisted collect-brief payloads, keyed by brief_id,
                    so a submit survives a process restart
+  reports        persisted scheduled-look report structures, keyed by
+                   report_id, so finalize_report can render truthful
+                   final_response text after actions execute
   run_log        failures and notable events; never shown to the user
 
 The store is the reason the user never hears about the same item twice:
@@ -83,6 +86,12 @@ CREATE TABLE IF NOT EXISTS briefs (
     created_ts REAL NOT NULL,
     payload_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reports (
+    report_id TEXT PRIMARY KEY,
+    window TEXT NOT NULL,
+    created_ts REAL NOT NULL,
+    payload_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS run_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -99,6 +108,7 @@ DELIVERED_RETENTION = 90 * 86400.0
 SEEN_RETENTION = 90 * 86400.0
 LOOKBACK_DONE_RETENTION = 30 * 86400.0
 BRIEF_RETENTION = 86400.0
+REPORT_RETENTION = 86400.0
 
 
 class StateStore:
@@ -141,6 +151,9 @@ class StateStore:
             self._conn.execute(
                 "DELETE FROM briefs WHERE created_ts < ?",
                 (now - BRIEF_RETENTION,))
+            self._conn.execute(
+                "DELETE FROM reports WHERE created_ts < ?",
+                (now - REPORT_RETENTION,))
             self._conn.commit()
 
     # -- seen items and dedupe -------------------------------------------
@@ -183,6 +196,16 @@ class StateStore:
             )
             self._conn.commit()
 
+    def unmark_seen(self, dedupe_key: str) -> None:
+        """Remove an item from seen_items so it can resurface on a later
+        poll (used when a held candidate expires; issue #29)."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM seen_items WHERE dedupe_key = ?",
+                (dedupe_key,),
+            )
+            self._conn.commit()
+
     # -- watermarks -------------------------------------------------------
 
     def get_watermark(self, adapter: str) -> Optional[float]:
@@ -203,6 +226,22 @@ class StateStore:
                 (adapter, float(ts)),
             )
             self._conn.commit()
+
+    def rewind_watermark(self, adapter: str, ts: float) -> None:
+        """Move an existing watermark backward to `ts` if it has already
+        advanced past `ts`. Never advances a watermark forward (issue #29)."""
+        target = float(ts)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT since_ts FROM watermarks WHERE adapter = ?",
+                (adapter,),
+            ).fetchone()
+            if row is not None and float(row["since_ts"]) > target:
+                self._conn.execute(
+                    "UPDATE watermarks SET since_ts = ? WHERE adapter = ?",
+                    (target, adapter),
+                )
+                self._conn.commit()
 
     # -- delivered log ----------------------------------------------------
 
@@ -274,7 +313,8 @@ class StateStore:
             return None if row is None else self._pending_row(row)
 
     def set_pending_status(self, pending_id: int, status: str) -> None:
-        decided = time.time() if status in ("approved", "declined") else None
+        decided = time.time() \
+            if status in ("approved", "declined", "failed") else None
         with self._lock:
             self._conn.execute(
                 "UPDATE pending_actions SET status = ?, decided_ts ="
@@ -282,6 +322,24 @@ class StateStore:
                 (status, decided, pending_id),
             )
             self._conn.commit()
+
+    def transition_pending_status(self, pending_id: int,
+                                  expected_status: str,
+                                  new_status: str) -> bool:
+        """Atomically move a pending row from expected_status to
+        new_status. Returns True iff this call won the transition
+        (issue #31): closes both multi-thread and cross-process
+        (gateway + CLI) check-then-set races."""
+        decided = time.time() \
+            if new_status in ("approved", "declined", "failed") else None
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE pending_actions SET status = ?, decided_ts ="
+                " COALESCE(?, decided_ts) WHERE id = ? AND status = ?",
+                (new_status, decided, pending_id, expected_status),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
 
     @staticmethod
     def _pending_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -364,6 +422,35 @@ class StateStore:
             self._conn.execute(
                 "DELETE FROM briefs WHERE brief_id = ?", (brief_id,))
             self._conn.commit()
+
+    # -- persisted reports ----------------------------------------------------
+
+    def save_report(self, report_id: str, window: str,
+                    entries: list[dict[str, Any]]) -> None:
+        """Persist the structured lines of a scheduled-look report so
+        finalize_report can rebuild final_response from actual action
+        statuses after execution (issue #27)."""
+        payload = {"entries": entries}
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO reports (report_id, window, created_ts,"
+                " payload_json) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(report_id) DO UPDATE SET"
+                " payload_json = excluded.payload_json",
+                (report_id, window, time.time(), json.dumps(payload)),
+            )
+            self._conn.commit()
+
+    def get_report(self, report_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reports WHERE report_id = ?", (report_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            out = dict(row)
+            out.update(json.loads(out.pop("payload_json")))
+            return out
 
     # -- look-back queue ----------------------------------------------------
 

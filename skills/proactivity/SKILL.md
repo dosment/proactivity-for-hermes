@@ -21,11 +21,17 @@ prepared, and leave the rest alone.
    `brief_id`, and your candidates. The plugin verifies every candidate
    against its source before delivering and applies the permissions
    gate to any action. In a scheduled (cron) look, pass
-   `delivery_mode` as `final_response` and make your final response
-   exactly the report's `final_response` field, verbatim: that is how
-   the gated message reaches the user, and `[SILENT]` means send
-   nothing. In a live conversation the plugin delivers directly; do not
-   repeat the message yourself.
+   `delivery_mode` as `final_response`:
+   - If the report has `execute_actions`, run each one with your own
+     tools, call `proactivity_resolve_pending` with decision `done` (or
+     `failed` if execution fails) for each id, and then call
+     `proactivity_finalize_report` with the report's `report_id`. Make
+     your final response exactly the finalized report's `final_response`
+     field, verbatim.
+   - Otherwise, make your final response exactly the submit report's
+     `final_response` field, verbatim (`[SILENT]` means send nothing).
+   In a live conversation the plugin delivers directly; do not repeat
+   the message yourself.
 4. If the brief has no items, or nothing survives your judgment, submit
    an empty candidate list. Silence is a valid outcome.
 
@@ -36,8 +42,11 @@ The submit report is not just a receipt:
 - `execute_actions`: actions in categories the user permitted. The
   plugin has NOT run them and will not say they are done. Run each one
   with your own tools, then call `proactivity_resolve_pending` with
-  decision `done` for its id. Never tell the user something is done
-  before you have run it and marked it done.
+  decision `done` (or `failed` if it fails) for its id. In a scheduled
+  (`final_response`) look, call `proactivity_finalize_report` with the
+  report's `report_id` afterwards so the message reflects which actions
+  actually succeeded. Never tell the user something is done before you
+  have run it and marked it done.
 - `changed`: candidates whose evidence changed while you were judging.
   Each comes with `fresh_items`, and the report's `follow_up_brief_id`
   names a one-shot brief holding those fresh items. Resubmit each
@@ -120,7 +129,8 @@ re-verifies the action's evidence first: if the underlying fact
 changed or vanished, the approval is refused and the action stays
 pending; relay the reason to the user rather than working around it.
 On a successful approve the tool returns the action payload: execute
-it with your own tools, then call again with decision `done`.
+it with your own tools, then call again with decision `done` (or
+`failed` if execution fails).
 
 ## Steering
 
