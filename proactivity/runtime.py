@@ -75,6 +75,9 @@ class PluginRuntime:
             tz=self.config.timezone or None,
             artifacts_dir=self.config.data_dir / "artifacts",
             prefs_file=self.prefs_file,
+            day_rules={w: self.config.days_for(w)
+                       for w in list(self.config.look_times) + ["urgent"]
+                       if self.config.days_for(w)},
         )
         self.cron_backend = None
         self.cron_lines: list[str] = []
@@ -284,6 +287,7 @@ class PluginRuntime:
             "urgent_enabled": urgent_enabled,
             "urgent_coverage": urgent_coverage,
             "cron": self.cron_lines,
+            "schedule": self._schedule_status(),
         }
         if urgent_passthrough:
             payload["urgent_monitor_note"] = (
@@ -299,6 +303,28 @@ class PluginRuntime:
             return None
         return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime(
             "%Y-%m-%d %H:%M UTC")
+
+    def _schedule_status(self) -> dict:
+        """Look times with their day rules and the longest gap between
+        scheduled looks across the week (issue #59)."""
+        from .config import DAY_NAMES, longest_gap
+        looks = {}
+        for window, hhmm in self.config.look_times.items():
+            days = self.config.look_days.get(window)
+            looks[window] = {
+                "time": hhmm,
+                "days": [DAY_NAMES[d] for d in days] if days else "daily",
+            }
+        gap = longest_gap(self.config.look_times, self.config.look_days)
+        out = {"looks": looks, "timezone": self.config.timezone or "local"}
+        if gap is not None:
+            out["longest_gap"] = (f"{gap['from']} to {gap['to']} "
+                                  f"({gap['hours']:g}h)")
+        urgent_days = self.config.urgent_days()
+        if self.config.urgent.get("enabled"):
+            out["urgent_days"] = [DAY_NAMES[d] for d in urgent_days] \
+                if urgent_days else "daily"
+        return out
 
     def _coverage_status(self) -> dict:
         """What each source can and cannot see (issue #60)."""

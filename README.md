@@ -209,6 +209,26 @@ directory to override defaults:
   targets). In a live conversation the plugin delivers to the chat
   itself, since `ctx.post_message` cannot target a channel; channel
   routing applies to scheduled looks.
+- **Weekday-only looks (`look_times` day rules):** a look time can be
+  `"HH:MM"` (every day) or `{"time": "HH:MM", "days": ...}` where
+  `days` is `"weekdays"`, `"weekends"`, or a list such as
+  `["mon", "wed", "fri"]`. Work-source installs usually want:
+
+  ```json
+  "look_times": {
+    "morning": {"time": "09:00", "days": "weekdays"},
+    "afternoon": {"time": "12:00", "days": "weekdays"},
+    "evening": {"time": "16:00", "days": "weekdays"}
+  }
+  ```
+
+  An excluded day does not run the look at all (the cron schedule
+  carries the day field, and the look checks the day again in code in
+  `timezone`), moves no watermark and consumes nothing; Monday's look
+  briefs what arrived over the weekend, once. The urgent lane follows
+  the union of the looks' days unless `urgent.days` says otherwise.
+  `/proactivity status` shows each look's days and the longest gap
+  between looks, for example `Fri 16:00 to Mon 09:00 (65h)`.
 - `dry_run`: when true, looks produce their full report but deliver
   nothing and change no state at all: no items are consumed, no
   watermarks move, no decisions are recorded. Use it to inspect
@@ -359,7 +379,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-275 tests, all passing. The suite covers dedupe and watermark
+285 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,
