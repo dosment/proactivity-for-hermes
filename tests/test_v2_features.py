@@ -364,10 +364,48 @@ class OneTapApprovalTests(unittest.TestCase):
                 self.assertIn(f"(#{pid})", report.final_response)
                 self.assertIn(f"/proactivity approve {pid}", report.final_response)
 
-                # Approve directly via slash command (no model guessing).
-                out = json.loads(rt.command_proactivity(f"approve {pid}"))
-                self.assertEqual(out["status"], "approved")
-                self.assertEqual(out["action"]["category"], "send_message")
+                # Approve directly via slash command: returns plain text
+                # (never raw tool JSON), queues execution if inject_message
+                # is available, and surfaces in approved_pending_execution.
+                out_text = rt.command_proactivity(f"approve {pid}")
+                self.assertIn(f"Approved #{pid}", out_text)
+                self.assertIn(f"run #{pid}", out_text)
+                self.assertNotIn("Execute this action now", out_text)
+                self.assertEqual(
+                    rt.state.get_pending(pid)["status"], "approved")
+                approved_list = json.loads(
+                    rt.tool_list_pending({"status": "approved"}))
+                self.assertEqual(
+                    [p["id"] for p in approved_list["pending"]], [pid])
+                brief2 = rt.engine.collect_brief("afternoon")
+                self.assertEqual(
+                    [p["id"] for p in brief2["approved_pending_execution"]],
+                    [pid])
+            finally:
+                rt.close()
+
+    def test_slash_approve_queues_turn_via_ctx_inject_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            injected = []
+
+            class InjectCtx:
+                def inject_message(self, content, role="user", **kwargs):
+                    injected.append(content)
+                    return True
+
+            rt = PluginRuntime(ctx=InjectCtx(), config=Config(data_dir=Path(tmp)))
+            try:
+                rt.adapters["tasks"].upsert_task(
+                    {"id": "t1", "title": "Renew lease", "status": "open"})
+                pid = rt.state.add_pending(
+                    "send_message", "Email landlord",
+                    {"category": "send_message", "description": "Send email"},
+                    evidence=[{"source": "tasks", "source_id": "t1"}])
+                out_text = rt.command_proactivity(f"approve {pid}")
+                self.assertIn("Queued an agent turn", out_text)
+                self.assertEqual(len(injected), 1)
+                self.assertIn(f"#{pid}", injected[0])
+                self.assertIn("proactivity_resolve_pending", injected[0])
             finally:
                 rt.close()
 
@@ -547,6 +585,174 @@ class DeliveredFeedbackTests(unittest.TestCase):
                 self.assertGreaterEqual(len(brief3["recent_feedback"]), 2)
             finally:
                 rt.close()
+
+
+# ---------------------------------------------------------------- PR #42 review fixes
+
+class PR42ReviewFixTests(unittest.TestCase):
+    def test_lookahead_uses_local_timezone_for_today_date_only_and_floating(self):
+        # Issue #34 review: in America/Chicago (UTC-6), a task due today
+        # ("2026-12-15") and a floating datetime ("2026-12-15T09:00") must
+        # both appear in the 07:00 CST morning look, not vanish as "past UTC".
+        from zoneinfo import ZoneInfo
+        chi = ZoneInfo("America/Chicago")
+        morning_7am = datetime(2026, 12, 15, 7, 0, tzinfo=chi).timestamp()
+        window_end = morning_7am + 36 * 3600.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks = TasksAdapter(Path(tmp) / "tasks.json", tz="America/Chicago")
+            tasks.upsert_task({
+                "id": "due-today", "title": "Pay rent today",
+                "status": "open", "due": "2026-12-15",
+            })
+            tasks.upsert_task({
+                "id": "due-9am", "title": "Call dentist",
+                "status": "open", "due": "2026-12-15T09:00",
+            })
+            tasks.upsert_task({
+                "id": "due-yesterday", "title": "Already past",
+                "status": "open", "due": "2026-12-14",
+            })
+            up = tasks.upcoming(morning_7am, window_end)
+            self.assertEqual(
+                sorted(i.source_id for i in up), ["due-9am", "due-today"])
+
+        # Same for CalDAV VALUE=DATE all-day event today in America/Chicago.
+        ical_allday = (
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n"
+            "UID:allday-today\nSUMMARY:Tax filing deadline\n"
+            "DTSTART;VALUE=DATE:20261215\n"
+            "DTSTAMP:20261201T000000Z\n"
+            "END:VEVENT\nEND:VCALENDAR\n"
+        )
+        cal = CalendarAdapter({
+            "url": "https://cal.example.com/cal/",
+            "timezone": "America/Chicago",
+            "_request": lambda u, b, h: _caldav_xml(ical_allday),
+        })
+        cal_up = cal.upcoming(morning_7am, window_end)
+        self.assertEqual([i.source_id for i in cal_up], ["allday-today"])
+
+    def test_low_level_cap_ranks_decisions_first_and_keeps_capped_unseen(self):
+        # Issue #36 review: when low level caps at 2, a decision proposed
+        # third must outrank pure deadline info, and the capped candidate's
+        # evidence must remain unseen for the next look.
+        prefs = Preferences(level="low")
+        fx = EngineFixture(preferences=prefs)
+        try:
+            fx.state.set_watermark("fake", 1000.0)
+            a = fx.adapters["fake"]
+            a.set_item(Item("fake", "d1", 2001.0, "task", {"title": "Deadline 1", "due": "2027-01-01"}))
+            a.set_item(Item("fake", "d2", 2002.0, "task", {"title": "Deadline 2", "due": "2027-01-02"}))
+            a.set_item(Item("fake", "dec1", 2003.0, "task", {"title": "Approve contract"}))
+            brief = fx.engine.collect_brief("morning")
+            report = fx.engine.submit_candidates("morning", [
+                {"kind": "information", "summary": "Deadline 1",
+                 "evidence": [{"source": "fake", "source_id": "d1"}]},
+                {"kind": "information", "summary": "Deadline 2",
+                 "evidence": [{"source": "fake", "source_id": "d2"}]},
+                {"kind": "decision", "summary": "Send signed contract",
+                 "evidence": [{"source": "fake", "source_id": "dec1"}],
+                 "action": {"category": "send_message",
+                            "description": "Send contract"}},
+            ], brief_id=brief["brief_id"])
+            # Decision won slot 1, Deadline 1 won slot 2, Deadline 2 was capped!
+            self.assertEqual(len(report.decisions), 1)
+            self.assertEqual(report.delivered, ["Deadline 1"])
+            self.assertEqual(report.capped_by_level, 1)
+
+            # Capped Deadline 2 must resurface on the next look!
+            brief2 = fx.engine.collect_brief("afternoon")
+            self.assertEqual([i["source_id"] for i in brief2["items"]], ["d2"])
+        finally:
+            fx.cleanup()
+
+    def test_urgent_monitor_fingerprints_caldav_and_imap_when_configured(self):
+        # Issue #35 review: urgent monitor script fingerprints remote
+        # CalDAV (PROPFIND getctag/getetag) and embeds IMAP coordinates
+        # without storing secrets.
+        import http.server
+        import os
+        import threading
+        from proactivity.triggers import ensure_urgent_monitor_script
+
+        ctag_box = {"val": "ctag-v1"}
+
+        class DavHandler(http.server.BaseHTTPRequestHandler):
+            def do_PROPFIND(self):
+                body = (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<D:multistatus xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/">'
+                    '<D:response><D:propstat><D:prop>'
+                    f'<CS:getctag>{ctag_box["val"]}</CS:getctag>'
+                    '<D:getetag>"etag-1"</D:getetag>'
+                    '</D:prop></D:propstat></D:response>'
+                    '</D:multistatus>'
+                ).encode()
+                self.send_response(207)
+                self.send_header("Content-Type", "application/xml")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), DavHandler)
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                cfg = Config(
+                    data_dir=base / "plugin-data" / "proactivity",
+                    urgent={"enabled": True, "interval_minutes": 15,
+                            "override_quiet_hours": False},
+                    adapters={
+                        "calendar": {
+                            "url": f"http://127.0.0.1:{port}/cal/",
+                            "username": "u",
+                            "password_env": "TEST_PROACTIVITY_DAV_PW",
+                        },
+                        "email": {
+                            "host": "imap.example.invalid",
+                            "port": 993,
+                            "username": "u@example.com",
+                            "password_env": "TEST_PROACTIVITY_IMAP_PW",
+                        },
+                    },
+                )
+                st = StateStore(cfg.state_db_path)
+                try:
+                    scripts_dir = base / "scripts"
+                    name = ensure_urgent_monitor_script(cfg, scripts_dir)
+                    script = scripts_dir / name
+                    script_src = script.read_text(encoding="utf-8")
+                    # Secrets must never be written into the script file.
+                    self.assertIn("TEST_PROACTIVITY_DAV_PW", script_src)
+                    self.assertIn("TEST_PROACTIVITY_IMAP_PW", script_src)
+                    self.assertNotIn("super-secret", script_src)
+
+                    env = dict(os.environ)
+                    env["TEST_PROACTIVITY_DAV_PW"] = "super-secret"
+                    env.pop("TEST_PROACTIVITY_IMAP_PW", None)
+                    p1 = subprocess.run([sys.executable, str(script)],
+                                        capture_output=True, text=True,
+                                        env=env, check=True)
+                    self.assertIn("calendar:", p1.stdout)
+
+                    # Changing the server ctag changes the fingerprint!
+                    ctag_box["val"] = "ctag-v2"
+                    p2 = subprocess.run([sys.executable, str(script)],
+                                        capture_output=True, text=True,
+                                        env=env, check=True)
+                    self.assertIn("calendar:", p2.stdout)
+                    self.assertNotEqual(p1.stdout, p2.stdout)
+                finally:
+                    st.close()
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

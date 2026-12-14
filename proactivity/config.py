@@ -24,8 +24,10 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _ROUTES = ("chat", "channel", "both")
@@ -72,6 +74,9 @@ class Config:
         "afternoon": 0.0,
         "evening": 30.0,
     })
+    # Optional IANA timezone (e.g. "America/Chicago") for date-only and
+    # floating look-ahead times. Empty falls back to the system local tz.
+    timezone: str = ""
     # Urgent lane settings (issue #35): off by default.
     urgent: dict = field(default_factory=lambda: {
         "enabled": False,
@@ -94,6 +99,15 @@ class Config:
     @property
     def tasks_path(self) -> Path:
         return self.data_dir / "tasks.json"
+
+    def resolve_timezone(self) -> tzinfo:
+        """Return the configured ZoneInfo or the host's current local tz."""
+        if self.timezone:
+            try:
+                return ZoneInfo(self.timezone)
+            except Exception:
+                pass
+        return datetime.now().astimezone().tzinfo
 
     @classmethod
     def load(cls, data_dir: Path | None = None,
@@ -161,6 +175,18 @@ class Config:
                     errors.append(
                         f"lookahead_hours.{window} is not a number; "
                         "keeping the default")
+        if "timezone" in raw:
+            tz_val = str(raw["timezone"] or "").strip()
+            if not tz_val:
+                self.timezone = ""
+            else:
+                try:
+                    ZoneInfo(tz_val)
+                    self.timezone = tz_val
+                except Exception:
+                    errors.append(
+                        f"timezone is not a valid IANA zone: {tz_val!r}; "
+                        "falling back to system timezone")
         if "urgent" in raw and isinstance(raw["urgent"], dict):
             u = raw["urgent"]
             if "enabled" in u:

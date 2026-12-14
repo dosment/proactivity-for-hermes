@@ -45,7 +45,7 @@ import re
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -104,9 +104,11 @@ def _split_prop(line: str) -> tuple[str, dict, str]:
     return name, params, value
 
 
-def _parse_ical_dt(value: str, params: Optional[dict] = None) -> Optional[float]:
+def _parse_ical_dt(value: str, params: Optional[dict] = None,
+                   default_tz: Optional[tzinfo] = None) -> Optional[float]:
     value = value.strip()
     params = params or {}
+    fallback_tz = default_tz if default_tz is not None else timezone.utc
     try:
         if value.endswith("Z") and "T" in value:
             dt = datetime.strptime(value, "%Y%m%dT%H%M%SZ")
@@ -118,14 +120,12 @@ def _parse_ical_dt(value: str, params: Optional[dict] = None) -> Optional[float]
                 try:
                     dt = dt.replace(tzinfo=ZoneInfo(tzid))
                 except Exception:
-                    dt = dt.replace(tzinfo=timezone.utc)
+                    dt = dt.replace(tzinfo=fallback_tz)
             else:
-                # Floating time: read as UTC so the result does not
-                # depend on the host's local zone.
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=fallback_tz)
         else:
             dt = datetime.strptime(value, "%Y%m%d")
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=fallback_tz)
     except ValueError:
         return None
     return dt.timestamp()
@@ -238,7 +238,8 @@ def _occ_id_from_ts(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
-def parse_vevents(ical_text: str) -> list[dict]:
+def parse_vevents(ical_text: str,
+                  default_tz: Optional[tzinfo] = None) -> list[dict]:
     """Extract VEVENTs as dicts with uid, changed_ts, and display fields.
 
     Sub-components nested inside a VEVENT (VALARM, for example) are
@@ -276,20 +277,25 @@ def parse_vevents(ical_text: str) -> list[dict]:
             current["description"] = _unescape_text(value.strip())
         elif name == "RECURRENCE-ID":
             current["recurrence_id"] = value.strip()
-            ts = _parse_ical_dt(value, params)
+            ts = _parse_ical_dt(value, params, default_tz=default_tz)
             if ts is not None:
                 current["recurrence_ts"] = ts
         elif name == "RRULE":
             current["rrule"] = value.strip()
         elif name == "EXDATE":
             for part in value.split(","):
-                ts = _parse_ical_dt(part, params)
+                ts = _parse_ical_dt(part, params, default_tz=default_tz)
                 if ts is not None:
                     current.setdefault("exdates", []).append(ts)
         elif name in ("DTSTAMP", "LAST-MODIFIED", "DTSTART", "DTEND"):
-            ts = _parse_ical_dt(value, params)
+            tz_for_field = (
+                default_tz if name in ("DTSTART", "DTEND") else timezone.utc
+            )
+            ts = _parse_ical_dt(value, params, default_tz=tz_for_field)
             if ts is not None:
                 current[name.lower().replace("-", "_")] = ts
+                if name == "DTSTART" and "T" not in value.strip():
+                    current["all_day"] = True
     for event in events:
         # LAST-MODIFIED is the change signal when the server provides
         # it. DTSTAMP is only a fallback: some servers regenerate it
@@ -309,9 +315,26 @@ class CalendarAdapter(SourceAdapter):
         self.username = settings.get("username", "")
         self.password_env = settings.get(
             "password_env", "PROACTIVITY_CALDAV_PASSWORD")
+        # Optional IANA zone for floating / VALUE=DATE events; empty
+        # uses the host's local timezone (issue #34).
+        tz_raw = settings.get("timezone")
+        if isinstance(tz_raw, tzinfo):
+            self._tz: Optional[tzinfo] = tz_raw
+        elif isinstance(tz_raw, str) and tz_raw.strip():
+            try:
+                self._tz = ZoneInfo(tz_raw.strip())
+            except Exception:
+                self._tz = None
+        else:
+            self._tz = None
         # Test seam: callable(url, body, headers) -> response text.
         self._request = settings.get("_request")
         self._fetch_cache: Optional[tuple[float, list]] = None
+
+    def _effective_tz(self) -> tzinfo:
+        if self._tz is not None:
+            return self._tz
+        return datetime.now().astimezone().tzinfo
 
     def _report(self, start: datetime, end: datetime) -> str:
         fmt = "%Y%m%dT%H%M%SZ"
@@ -348,9 +371,10 @@ class CalendarAdapter(SourceAdapter):
         except ET.ParseError as exc:
             raise SourceUnavailable(
                 f"CalDAV response was not XML: {exc}") from exc
+        tz = self._effective_tz()
         for elem in root.iter():
             if elem.tag.endswith("calendar-data") and elem.text:
-                events.extend(parse_vevents(elem.text))
+                events.extend(parse_vevents(elem.text, default_tz=tz))
         return events
 
     def _fetch_window_events(self) -> list[dict]:
@@ -469,8 +493,13 @@ class CalendarAdapter(SourceAdapter):
         for e in events:
             if e.get("rrule") and not e.get("recurrence_id"):
                 overridden = overrides_by_uid.get(e["uid"], set())
-                for occ_ts in _expand_rrule(e, window_start, window_end):
+                span = 86400.0 if e.get("all_day") else 0.0
+                for occ_ts in _expand_rrule(
+                        e, window_start - span, window_end):
                     if occ_ts in overridden:
+                        continue
+                    occ_end = occ_ts + span
+                    if occ_end < window_start or occ_ts > window_end:
                         continue
                     rec_id = _occ_id_from_ts(occ_ts)
                     item = self._occurrence_item(e, occ_ts, rec_id)
@@ -479,7 +508,14 @@ class CalendarAdapter(SourceAdapter):
                         items.append(item)
             else:
                 dtstart = e.get("dtstart")
-                if dtstart is not None and window_start <= dtstart <= window_end:
+                if dtstart is None:
+                    continue
+                if e.get("all_day"):
+                    dtend = e.get("dtend") or (dtstart + 86400.0)
+                    overlaps = dtend >= window_start and dtstart <= window_end
+                else:
+                    overlaps = window_start <= dtstart <= window_end
+                if overlaps:
                     item = self._to_item(e)
                     if item.source_id not in seen_ids:
                         seen_ids.add(item.source_id)
