@@ -256,6 +256,10 @@ class Config:
 
 
 DAY_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+_DAY_LOOKUP = {name: i for i, names in enumerate((
+    ("sun", "sunday"), ("mon", "monday"), ("tue", "tues", "tuesday"),
+    ("wed", "weds", "wednesday"), ("thu", "thur", "thurs", "thursday"),
+    ("fri", "friday"), ("sat", "saturday"))) for name in names}
 _DAY_ALIASES = {
     "weekdays": [1, 2, 3, 4, 5],
     "weekends": [0, 6],
@@ -277,13 +281,15 @@ def parse_days(raw) -> list[int]:
         raise ValueError(f"days must be a non-empty list, got {raw!r}")
     out: set[int] = set()
     for entry in raw:
+        if isinstance(entry, bool):
+            raise ValueError(f"unknown day {entry!r}")
         if isinstance(entry, int) and 0 <= entry <= 6:
             out.add(entry)
             continue
-        name = str(entry).strip().lower()[:3]
-        if name not in DAY_NAMES:
+        name = str(entry).strip().lower()
+        if name not in _DAY_LOOKUP:
             raise ValueError(f"unknown day {entry!r}")
-        out.add(DAY_NAMES.index(name))
+        out.add(_DAY_LOOKUP[name])
     return sorted(out)
 
 
