@@ -51,7 +51,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from .config import Config, cron_expression
+from .config import Config, cron_days, cron_expression
 
 SKILL_NAME = "proactivity:proactivity"
 LOOKBACK_MONITOR_SCRIPT = "proactivity-lookback-monitor.py"
@@ -576,7 +576,8 @@ def desired_jobs(config: Config,
     for window, hhmm in config.look_times.items():
         job = {
             "name": f"proactivity-look-{window}",
-            "schedule": cron_expression(hhmm),
+            "schedule": cron_expression(
+                hhmm, config.look_days.get(window)),
             "prompt": LOOK_PROMPT.format(window=window),
             "window": window,
             "deliver": deliver,
@@ -610,7 +611,10 @@ def desired_jobs(config: Config,
         interval = max(1, min(59, int(config.urgent.get("interval_minutes", 15))))
         urgent_job = {
             "name": "proactivity-urgent-sweep",
-            "schedule": f"*/{interval} * * * *",
+            # Day rules (issue #59): cron itself skips excluded days,
+            # so an excluded weekend tick costs nothing at all.
+            "schedule": f"*/{interval} * * * "
+                        f"{cron_days(config.urgent_days())}",
             "prompt": URGENT_PROMPT,
             "window": "urgent",
             "deliver": deliver,
