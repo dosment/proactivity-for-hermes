@@ -463,9 +463,9 @@ class PluginRuntime:
         lifecycle review (issue #56).
         """
         check = check_pending_evidence(self.adapters, self.state, entry)
-        # "completed" alone does not block an explicit approval: the
-        # content is unchanged and the user is deciding with it in view.
-        if check.status in ("ok", "completed"):
+        # A completed item blocks approval too: acting on work that was
+        # finished after the decision was parked is acting on stale facts.
+        if check.status == "ok":
             return None
         return check.detail
 
