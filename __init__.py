@@ -24,7 +24,8 @@ SKILL_DESCRIPTION = (
 
 COMMAND_ARGS_HINT = (
     "[status|pending|decide|approve <id>|decline <id>|log [today|week]|"
-    "permits|feedback <id> <handled|not_useful|never> [topic]|"
+    "permits|feedback <id> <handled|not_useful|useful|never> [topic]|"
+    "undo [id]|autotune <soft|ask|off>|"
     "goal <text>|ungoal <text>|never <topic>|tell <topic>|"
     "permit <category>|unpermit <category>|more|less|off|"
     "quiet <HH:MM-HH:MM|off>|pause <YYYY-MM-DD>|resume]"
@@ -130,10 +131,12 @@ def register(ctx):
         _tool(
             "proactivity_update_preferences",
             "Update PROACTIVITY.md from conversation. Actions: "
-            "add_tell, add_never, add_goal, remove_goal, add_permit, "
-            "remove_permit, add_window, remove_window, set_level "
-            "(off|low|normal|high), more, less, set_quiet_hours "
-            "(HH:MM-HH:MM or off), pause_until (ISO date), resume.",
+            "add_tell, add_never, remove_never, add_less, remove_less "
+            "(deprioritise a topic without blocking it), add_goal, "
+            "remove_goal, add_permit, remove_permit, add_window, "
+            "remove_window, set_level (off|low|normal|high), more, less, "
+            "set_quiet_hours (HH:MM-HH:MM or off), set_auto_tune "
+            "(soft|ask|off), pause_until (ISO date), resume.",
             {"action": {"type": "string"},
              "value": {"type": "string"}},
             ["action"], wrap(runtime.tool_update_preferences)),
@@ -148,13 +151,25 @@ def register(ctx):
             "proactivity_feedback",
             "Record user feedback on a delivered item: 'handled' "
             "(suppresses follow-ups on its evidence), 'not_useful' "
-            "(shown in future briefs so the model learns), or 'never' "
-            "(adds topic to Never tell me about in one step).",
+            "(counted into feedback patterns that can tune preferences), "
+            "'useful' (more like this; offsets not_useful), or 'never' "
+            "(adds topic to Never tell me about in one step). Topic "
+            "defaults to the delivered item's own topic.",
             {"delivered_id": {"type": "integer"},
              "feedback": {"type": "string",
-                          "enum": ["handled", "not_useful", "never"]},
+                          "enum": ["handled", "not_useful", "useful",
+                                   "never"]},
              "topic": {"type": "string"}},
             ["delivered_id", "feedback"], wrap(runtime.tool_feedback)),
+        _tool(
+            "proactivity_undo_tune",
+            "Reverse a preference change proactivity made from feedback "
+            "patterns (or one the user approved). Call it when the user "
+            "says 'undo' after a 'Tuned:' line. Without an id, undoes "
+            "the most recent active change; it is not proposed again "
+            "for 30 days.",
+            {"id": {"type": "integer"}},
+            [], wrap(runtime.tool_undo_tune)),
         _tool(
             "proactivity_lookback_due",
             "Report how many finished sessions are due for their "

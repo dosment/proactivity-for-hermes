@@ -41,6 +41,9 @@ CONSEQUENTIAL_CATEGORIES = frozenset({
     "sign_up",
     "irreversible",
     "add_goal",
+    # Preference changes proposed by a look (issue #54). Never
+    # permittable: the soft auto-tune tier covers routine tuning.
+    "update_preference",
 })
 
 # The fixed action category vocabulary, published in SKILL.md. A
@@ -66,6 +69,15 @@ _CONSEQUENTIAL_WORDS = re.compile(
     re.IGNORECASE)
 
 
+def normalize_topic(raw) -> str:
+    """Canonical form for feedback grouping (issue #54): lowercase,
+    punctuation to spaces, collapsed whitespace, at most 60 chars, so
+    "HubSpot ticket updates." and "hubspot  ticket updates" agree."""
+    text = re.sub(r"[^\w\s-]", " ", str(raw or "").lower())
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:60].strip()
+
+
 def normalize_category(raw) -> str:
     """Canonical form for category comparison: lowercase, with runs of
     spaces and hyphens folded to single underscores."""
@@ -85,6 +97,9 @@ class Candidate:
     # Evidence refs from the model that did not resolve to briefed
     # items. Any entry here rejects the candidate (issue #5).
     unresolved_evidence: list = field(default_factory=list)
+    # Short canonical topic ("hubspot ticket updates") so feedback on
+    # delivered items can be grouped into patterns (issue #54).
+    topic: str = ""
 
     def evidence_refs(self) -> list[dict]:
         return [{"source": i.source, "source_id": i.source_id}
@@ -124,6 +139,7 @@ class Candidate:
             detail=str(data.get("detail", "")),
             session_id=str(session_id) if session_id else None,
             unresolved_evidence=unresolved,
+            topic=normalize_topic(data.get("topic", "")),
         )
 
     def to_dict(self) -> dict:
@@ -134,6 +150,7 @@ class Candidate:
             "action": self.action,
             "detail": self.detail,
             "session_id": self.session_id,
+            "topic": self.topic,
         }
 
 

@@ -3,6 +3,11 @@
 Sections:
   ## Tell me about        topics the user wants surfaced
   ## Never tell me about  topics that must never be delivered
+  ## Less about           topics to deprioritise, not block (issue #54):
+                          raised only with a deadline, a decision, or
+                          an action. Auto-tune adds entries here from
+                          feedback patterns; decay and undo metadata
+                          live in state.db, never in this file.
   ## Delivery windows     free-text notes on when messages may arrive
   ## Permits              action categories the agent may do unasked
   ## Paused until         optional ISO date; while in the future, no looks
@@ -30,6 +35,7 @@ from .gates import normalize_category
 
 SECTION_TELL = "Tell me about"
 SECTION_NEVER = "Never tell me about"
+SECTION_LESS = "Less about"
 SECTION_GOALS = "Goals"
 SECTION_ARCHIVED_GOALS = "Archived goals"
 SECTION_WINDOWS = "Delivery windows"
@@ -38,12 +44,17 @@ SECTION_PERMITS = "Permits"
 SECTION_PAUSED = "Paused until"
 
 VALID_LEVELS = ("off", "low", "normal", "high")
+# Self-steering from feedback patterns (issue #54): soft auto-applies
+# topic-scoped "Less about" changes with notice and undo; ask parks
+# every change as a decision; off proposes nothing.
+VALID_AUTO_TUNE = ("soft", "ask", "off")
 _QUIET_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)\s*-\s*([01]\d|2[0-3]):([0-5]\d)$")
 _GOAL_DATE_RE = re.compile(r"(?:,\s*|\s+)(\d{4}-\d{2}-\d{2})\s*$")
 
 _KNOWN = {
     SECTION_TELL.lower(): SECTION_TELL,
     SECTION_NEVER.lower(): SECTION_NEVER,
+    SECTION_LESS.lower(): SECTION_LESS,
     SECTION_GOALS.lower(): SECTION_GOALS,
     SECTION_ARCHIVED_GOALS.lower(): SECTION_ARCHIVED_GOALS,
     SECTION_WINDOWS.lower(): SECTION_WINDOWS,
@@ -57,6 +68,8 @@ DEFAULT_TEXT = """# Proactivity preferences
 ## Tell me about
 
 ## Never tell me about
+
+## Less about
 
 ## Goals
 
@@ -95,10 +108,27 @@ def _normalize_quiet_hours(raw: str) -> Optional[str]:
     return f"{m.group(1)}:{m.group(2)}-{m.group(3)}:{m.group(4)}"
 
 
+def _match_entry(entries, text: str) -> Optional[str]:
+    """First entry found in `text` as a whole word or phrase."""
+    low = (text or "").lower()
+    for entry in entries:
+        needle = entry.strip().lower()
+        if not needle:
+            continue
+        prefix = r"(?<!\w)" if (needle[0].isalnum()
+                                or needle[0] == "_") else ""
+        suffix = r"(?!\w)" if (needle[-1].isalnum()
+                               or needle[-1] == "_") else ""
+        if re.search(prefix + re.escape(needle) + suffix, low):
+            return entry
+    return None
+
+
 @dataclass
 class Preferences:
     tell_about: list = field(default_factory=list)
     never_about: list = field(default_factory=list)
+    less_about: list = field(default_factory=list)
     goals: list = field(default_factory=list)
     archived_goals: list = field(default_factory=list)
     windows: list = field(default_factory=list)
@@ -107,6 +137,7 @@ class Preferences:
     # Structured volume dial and quiet hours (issue #36).
     level: str = "normal"               # off | low | normal | high
     quiet_hours: Optional[str] = None   # e.g. "21:00-06:30" (local tz)
+    auto_tune: str = "soft"             # soft | ask | off (issue #54)
     # Hand-written content the parser does not manage: prose notes
     # under known sections, and (heading, lines) for unknown sections.
     # Both are written back verbatim by render().
@@ -117,18 +148,11 @@ class Preferences:
 
     def blocked_by(self, text: str) -> Optional[str]:
         """Return the matching Never tell me about entry, or None."""
-        low = text.lower()
-        for entry in self.never_about:
-            needle = entry.strip().lower()
-            if not needle:
-                continue
-            prefix = r"(?<!\w)" if (needle[0].isalnum()
-                                    or needle[0] == "_") else ""
-            suffix = r"(?!\w)" if (needle[-1].isalnum()
-                                   or needle[-1] == "_") else ""
-            if re.search(prefix + re.escape(needle) + suffix, low):
-                return entry
-        return None
+        return _match_entry(self.never_about, text)
+
+    def deprioritized_by(self, text: str) -> Optional[str]:
+        """Return the matching Less about entry, or None (issue #54)."""
+        return _match_entry(self.less_about, text)
 
     def is_blocked(self, text: str) -> bool:
         """True when `text` matches a Never tell me about entry."""
@@ -191,6 +215,8 @@ class Preferences:
             return f"## {name}\n\n{body}{extra}\n"
 
         settings_lines = [f"level: {self.level}"]
+        if self.auto_tune != "soft":
+            settings_lines.append(f"auto_tune: {self.auto_tune}")
         if self.quiet_hours:
             settings_lines.append(f"quiet_hours: {self.quiet_hours}")
         paused = f"{self.paused_until}\n" if self.paused_until else ""
@@ -198,6 +224,7 @@ class Preferences:
             "# Proactivity preferences\n\n"
             + section(SECTION_TELL, bullets(self.tell_about))
             + section(SECTION_NEVER, bullets(self.never_about))
+            + section(SECTION_LESS, bullets(self.less_about))
             + section(SECTION_GOALS, bullets(self.goals))
             + (section(SECTION_ARCHIVED_GOALS, bullets(self.archived_goals))
                if self.archived_goals else "")
@@ -251,6 +278,9 @@ def parse_preferences(text: str) -> Preferences:
             if k_low == "level" and v_str.lower() in VALID_LEVELS:
                 prefs.level = v_str.lower()
                 continue
+            if k_low == "auto_tune" and v_str.lower() in VALID_AUTO_TUNE:
+                prefs.auto_tune = v_str.lower()
+                continue
             if k_low == "quiet_hours":
                 try:
                     prefs.quiet_hours = _normalize_quiet_hours(v_str)
@@ -265,6 +295,8 @@ def parse_preferences(text: str) -> Preferences:
                 prefs.tell_about.append(entry)
             elif section == SECTION_NEVER:
                 prefs.never_about.append(entry)
+            elif section == SECTION_LESS:
+                prefs.less_about.append(entry)
             elif section == SECTION_GOALS:
                 prefs.goals.append(entry)
             elif section == SECTION_ARCHIVED_GOALS:
@@ -316,7 +348,8 @@ class PreferencesFile:
     def update(self, action: str, value: str) -> Preferences:
         """Apply one conversational change and persist it.
 
-        Actions: add_tell, add_never, add_permit, remove_permit,
+        Actions: add_tell, add_never, remove_never, add_less,
+        remove_less, set_auto_tune, add_permit, remove_permit,
         add_window, remove_window, pause_until (ISO date), resume.
 
         The action is matched first (issue #22): a known action with a
@@ -339,6 +372,28 @@ class PreferencesFile:
             need_value()
             if value not in prefs.never_about:
                 prefs.never_about.append(value)
+        elif action == "remove_never":
+            need_value()
+            low = value.lower()
+            prefs.never_about = [
+                e for e in prefs.never_about if e.lower() != low]
+        elif action == "add_less":
+            need_value()
+            if value.lower() not in (e.lower() for e in prefs.less_about):
+                prefs.less_about.append(value)
+        elif action == "remove_less":
+            need_value()
+            low = value.lower()
+            prefs.less_about = [
+                e for e in prefs.less_about if e.lower() != low]
+        elif action == "set_auto_tune":
+            need_value()
+            mode = value.lower()
+            if mode not in VALID_AUTO_TUNE:
+                raise ValueError(
+                    f"auto_tune must be one of {VALID_AUTO_TUNE}, "
+                    f"got {value!r}")
+            prefs.auto_tune = mode
         elif action == "add_permit":
             need_value()
             # Permits are categories, and categories compare in
