@@ -529,16 +529,20 @@ class McpUrgentFingerprintTests(unittest.TestCase):
             rt = PluginRuntime(ctx=FakeCtx(), config=cfg)
             try:
                 st = json.loads(rt.tool_status({}))
-                self.assertEqual(
-                    st["urgent_coverage"]["linear"], "gateway_fingerprint")
+                # Before first refresh, status must report pending rather
+                # than falsely claiming active coverage (PR #49).
+                self.assertIn("pending", st["urgent_coverage"]["linear"])
 
                 scripts_dir = base / "scripts"
                 name = ensure_urgent_monitor_script(cfg, scripts_dir)
                 script = scripts_dir / name
 
-                # Initial fingerprint refresh -> monitor outputs connector line.
+                # Initial fingerprint refresh -> status flips to active
+                # with last_refreshed timestamp, and monitor outputs line.
                 fp1 = json.loads(rt.tool_urgent_fingerprint({}))
                 self.assertTrue(fp1["ok"])
+                st2 = json.loads(rt.tool_status({}))
+                self.assertIn("last_refreshed:", st2["urgent_coverage"]["linear"])
                 p1 = subprocess.run([sys.executable, str(script)],
                                     capture_output=True, text=True, check=True)
                 self.assertIn("connector:linear:", p1.stdout)
@@ -560,6 +564,178 @@ class McpUrgentFingerprintTests(unittest.TestCase):
                 self.assertNotEqual(p2.stdout, p3.stdout)
             finally:
                 rt.close()
+
+    def test_daemon_refresher_runs_from_non_loop_thread_and_stops_on_close(self):
+        # PR #49 review #1: Hermes runs register() on a plain worker thread
+        # with no asyncio loop. start() must still refresh fingerprints via
+        # a daemon thread and stop cleanly on close().
+        refreshed = threading.Event()
+
+        class FakeCtx:
+            def call_mcp(self, server, tool, args, timeout=30.0):
+                refreshed.set()
+                return {"ok": True, "data": {"issues": [
+                    {"id": "LIN-7", "updatedAt": "2026-12-14T10:00:00Z", "title": "Ping"}
+                ]}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(
+                data_dir=Path(tmp),
+                urgent={"enabled": True, "interval_minutes": 15,
+                        "fingerprint_interval_seconds": 60.0,
+                        "override_quiet_hours": False},
+                adapters={
+                    "linear": {
+                        "type": "mcp",
+                        "server": "linear",
+                        "kind": "task",
+                        "list_tool": "list_issues",
+                        "items_path": "issues",
+                        "urgent_monitor": True,
+                        "fields": {"id": "id", "timestamp": "updatedAt",
+                                   "summary": "title"},
+                    }
+                },
+            )
+            rt = PluginRuntime(ctx=FakeCtx(), config=cfg)
+            try:
+                # Call start() on a separate thread with no asyncio loop,
+                # mirroring Hermes's plugins_loader thread.
+                loader = threading.Thread(target=rt.start)
+                loader.start()
+                loader.join(timeout=5.0)
+                self.assertTrue(refreshed.wait(timeout=3.0))
+                # Wait briefly for SQLite write to commit.
+                deadline = time.time() + 2.0
+                while "linear" not in rt.state.list_source_fingerprints() \
+                        and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertIn("linear", rt.state.list_source_fingerprints())
+                st = json.loads(rt.tool_status({}))
+                self.assertIn("last_refreshed:", st["urgent_coverage"]["linear"])
+            finally:
+                rt.close()
+                self.assertFalse(
+                    rt._fp_thread is not None and rt._fp_thread.is_alive())
+
+
+# ---------------------------------------------------------------- PR #49 Slack & HubSpot review fixes
+
+class PR49ReviewFixTests(unittest.TestCase):
+    def test_slack_catches_reply_in_preexisting_thread_across_looks(self):
+        # PR #49 review #2: parent posted in look 1; reply posted in look 2
+        # when conversations.history(oldest=look1_end) no longer returns the parent.
+        look = {"step": 1}
+
+        def fake_request(method, params):
+            if method == "auth.test":
+                return {"ok": True, "user_id": "U_BOT"}
+            if method == "users.info":
+                return {"ok": True, "user": {"profile": {"display_name": params["user"]}}}
+            if method == "conversations.history":
+                if look["step"] == 1:
+                    return {"ok": True, "messages": [
+                        {"ts": "2000.000100", "user": "U_ALEX",
+                         "text": "Starting thread yesterday", "reply_count": 0}
+                    ]}
+                return {"ok": True, "messages": []}
+            if method == "conversations.replies":
+                if look["step"] == 2 and params["ts"] == "2000.000100":
+                    return {"ok": True, "messages": [
+                        {"ts": "2000.000100", "user": "U_ALEX",
+                         "text": "Starting thread yesterday"},
+                        {"ts": "3000.000200", "user": "U_KIM",
+                         "text": "Following up today!"},
+                    ]}
+                return {"ok": True, "messages": []}
+            return {"ok": False, "error": "unexpected"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = StateStore(Path(tmp) / "state.db")
+            try:
+                adapter = SlackAdapter({
+                    "channels": ["C1"], "include_threads": True,
+                    "_request": fake_request,
+                }, state=st)
+                items1 = adapter.poll(1500.0)
+                self.assertEqual([i.source_id for i in items1], ["C1:2000.000100"])
+
+                # Look 2: history is empty, but active thread tracking catches reply!
+                look["step"] = 2
+                items2 = adapter.poll(2500.0)
+                self.assertEqual(
+                    [i.source_id for i in items2],
+                    ["C1:2000.000100:3000.000200"])
+            finally:
+                st.close()
+
+    def test_slack_paginates_conversations_history_and_tracks_overflow(self):
+        # PR #49 review #3: follow response_metadata.next_cursor up to max_pages.
+        def fake_request(method, params):
+            if method == "auth.test":
+                return {"ok": True, "user_id": "U_BOT"}
+            if method == "users.info":
+                return {"ok": True, "user": {"profile": {"display_name": "Alex"}}}
+            if method == "conversations.history":
+                cur = params.get("cursor")
+                if not cur:
+                    return {
+                        "ok": True,
+                        "messages": [{"ts": "2002.000000", "user": "U1", "text": "Page 1"}],
+                        "response_metadata": {"next_cursor": "cur-2"},
+                    }
+                if cur == "cur-2":
+                    return {
+                        "ok": True,
+                        "messages": [{"ts": "2001.000000", "user": "U1", "text": "Page 2"}],
+                        "response_metadata": {"next_cursor": "cur-3"},
+                    }
+                return {"ok": True, "messages": []}
+            return {"ok": False, "error": "unexpected"}
+
+        adapter = SlackAdapter({
+            "channels": ["C1"], "include_threads": False, "max_pages": 2,
+            "_request": fake_request,
+        })
+        items = adapter.poll(1500.0)
+        self.assertEqual(
+            sorted(i.source_id for i in items),
+            ["C1:2001.000000", "C1:2002.000000"])
+        # Still had cur-3 after max_pages=2 -> overflow recorded.
+        self.assertEqual(adapter.last_overflow, 1)
+
+    def test_hubspot_excludes_custom_pipeline_closed_deal_via_hs_is_closed(self):
+        # PR #49 minor: custom pipelines use numeric stage IDs, so hs_is_closed
+        # must exclude closed deals even when dealstage isn't "closedwon".
+        chi = ZoneInfo("America/Chicago")
+        morning_7am = datetime(2026, 12, 15, 7, 0, tzinfo=chi).timestamp()
+        window_end = morning_7am + 36 * 3600.0
+
+        def fake_request(method, path, body):
+            return {"results": [
+                {"id": "301", "archived": False, "properties": {
+                    "dealname": "Custom Pipeline Closed",
+                    "dealstage": "98765432",
+                    "hs_is_closed": "true",
+                    "closedate": "2026-12-15",
+                    "hs_lastmodifieddate": "1797270000000",
+                }},
+                {"id": "302", "archived": False, "properties": {
+                    "dealname": "Custom Pipeline Open",
+                    "dealstage": "12345678",
+                    "hs_is_closed": "false",
+                    "closedate": "2026-12-15",
+                    "hs_lastmodifieddate": "1797270000000",
+                }},
+            ]}
+
+        adapter = HubSpotAdapter({
+            "objects": ["deals"],
+            "timezone": "America/Chicago",
+            "_request": fake_request,
+        })
+        up = adapter.upcoming(morning_7am, window_end)
+        self.assertEqual([i.source_id for i in up], ["deals:302"])
 
 
 if __name__ == "__main__":

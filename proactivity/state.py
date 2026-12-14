@@ -140,6 +140,12 @@ CREATE TABLE IF NOT EXISTS source_fingerprints (
     fingerprint TEXT NOT NULL,
     updated_ts REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS slack_active_threads (
+    channel_id TEXT NOT NULL,
+    thread_ts TEXT NOT NULL,
+    last_activity_ts REAL NOT NULL,
+    PRIMARY KEY (channel_id, thread_ts)
+);
 """
 
 # Retention for the pruning pass (issue #25): diagnostics and history
@@ -759,3 +765,48 @@ class StateStore:
                 " ORDER BY source"
             ).fetchall()
             return {r["source"]: r["fingerprint"] for r in rows}
+
+    def list_source_fingerprint_meta(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source, fingerprint, updated_ts"
+                " FROM source_fingerprints ORDER BY source"
+            ).fetchall()
+            return {
+                r["source"]: {
+                    "fingerprint": r["fingerprint"],
+                    "updated_ts": float(r["updated_ts"]),
+                }
+                for r in rows
+            }
+
+    # -- Slack active-thread tracking (issue #47) ---------------------------
+
+    def record_slack_thread(self, channel_id: str, thread_ts: str,
+                            last_activity_ts: float) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO slack_active_threads"
+                " (channel_id, thread_ts, last_activity_ts) VALUES (?, ?, ?)"
+                " ON CONFLICT(channel_id, thread_ts) DO UPDATE SET"
+                " last_activity_ts = MAX(last_activity_ts, excluded.last_activity_ts)",
+                (str(channel_id), str(thread_ts), float(last_activity_ts)),
+            )
+            self._conn.commit()
+
+    def list_slack_threads(self, channel_id: str, min_activity_ts: float,
+                           limit: int = 50) -> list[str]:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM slack_active_threads"
+                " WHERE channel_id = ? AND last_activity_ts < ?",
+                (str(channel_id), float(min_activity_ts)),
+            )
+            rows = self._conn.execute(
+                "SELECT thread_ts FROM slack_active_threads"
+                " WHERE channel_id = ? AND last_activity_ts >= ?"
+                " ORDER BY last_activity_ts DESC LIMIT ?",
+                (str(channel_id), float(min_activity_ts), int(limit)),
+            ).fetchall()
+            self._conn.commit()
+            return [str(r["thread_ts"]) for r in rows]
