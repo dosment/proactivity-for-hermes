@@ -54,6 +54,7 @@ KNOWN_CATEGORIES = CONSEQUENTIAL_CATEGORIES | frozenset({
     "draft_reply",
     "reminder",
     "note",
+    "save_memory",
 })
 
 # Backstop for mislabelled categories: a benign category whose own

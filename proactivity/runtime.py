@@ -71,6 +71,7 @@ class PluginRuntime:
             urgent_overrides_quiet_hours=bool(
                 self.config.urgent.get("override_quiet_hours", False)),
             tz=self.config.timezone or None,
+            artifacts_dir=self.config.data_dir / "artifacts",
         )
         self.cron_backend = None
         self.cron_lines: list[str] = []
@@ -197,6 +198,31 @@ class PluginRuntime:
             source_costs[name] = est() if callable(est) else "1 poll"
             if name == "tasks":
                 urgent_coverage[name] = "direct" if urgent_enabled else "off"
+            elif name == "slack":
+                # Hermes Tier-1 strips SLACK_BOT_TOKEN from child
+                # subprocesses even when listed in terminal.env_passthrough,
+                # so Slack urgent coverage uses the in-process gateway
+                # fingerprint thread (unless a non-Tier-1 token_env is used).
+                raw_cfg = self.config.adapters.get("slack") or {}
+                env_key = str(raw_cfg.get("token_env", "SLACK_BOT_TOKEN"))
+                if urgent_enabled and raw_cfg.get("channels"):
+                    if env_key.upper() == "SLACK_BOT_TOKEN":
+                        meta = fp_meta.get(name)
+                        if meta and meta.get("updated_ts"):
+                            ts_iso = datetime.fromtimestamp(
+                                meta["updated_ts"], tz=timezone.utc
+                            ).strftime("%Y-%m-%d %H:%M UTC")
+                            urgent_coverage[name] = (
+                                f"gateway_fingerprint (last_refreshed: {ts_iso})")
+                        else:
+                            urgent_coverage[name] = (
+                                "gateway_fingerprint_pending (not yet refreshed)")
+                    else:
+                        urgent_passthrough.append(env_key)
+                        urgent_coverage[name] = (
+                            f"direct (env_passthrough: {env_key})")
+                else:
+                    urgent_coverage[name] = "scheduled_only"
             elif callable(getattr(adapter, "fingerprint", None)):
                 if urgent_enabled and getattr(adapter, "urgent_monitor", False):
                     meta = fp_meta.get(name)
@@ -211,7 +237,7 @@ class PluginRuntime:
                             "gateway_fingerprint_pending (not yet refreshed)")
                 else:
                     urgent_coverage[name] = "scheduled_only"
-            elif name in ("email", "calendar", "slack", "hubspot"):
+            elif name in ("email", "calendar", "hubspot"):
                 raw_cfg = self.config.adapters.get(name) or {}
                 env_key = None
                 if name == "email" and raw_cfg.get("host"):
@@ -220,8 +246,6 @@ class PluginRuntime:
                 elif name == "calendar" and raw_cfg.get("url"):
                     env_key = str(raw_cfg.get(
                         "password_env", "PROACTIVITY_CALDAV_PASSWORD"))
-                elif name == "slack" and raw_cfg.get("channels"):
-                    env_key = str(raw_cfg.get("token_env", "SLACK_BOT_TOKEN"))
                 elif name == "hubspot":
                     env_key = str(raw_cfg.get(
                         "token_env", "HUBSPOT_ACCESS_TOKEN"))
