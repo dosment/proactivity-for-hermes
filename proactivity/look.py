@@ -631,10 +631,14 @@ class LookEngine:
                         since = ch["ts"]
                 if since is None:
                     continue  # hand-written entry: leave it alone
+                # Same window and useful offset as the first tune.
+                since = max(float(since),
+                            time.time() - TUNE_WINDOW_DAYS * 86400.0)
                 recent = [p for p in self.state.feedback_patterns(
                     since_ts=since) if p["topic"] == topic]
                 n = recent[0]["not_useful"] if recent else 0
-                if n >= TUNE_MIN_NOT_USEFUL \
+                useful = recent[0]["useful"] if recent else 0
+                if n >= TUNE_MIN_NOT_USEFUL and n > useful \
                         and not self.state.preference_change_blocked(
                             "add_never", topic) \
                         and not self._pending_preference("add_never", topic):
@@ -1071,6 +1075,11 @@ class LookEngine:
         surviving = passed_now + held_passed
         capped_items: list[Item] = []
 
+        # Issue #54: lapse expired auto-tunes first, so an entry past its
+        # 60 days no longer suppresses anything on this look.
+        if window not in ("urgent", "lookback") and not dry:
+            self._decay_tunes()
+
         # Issue #54: "Less about" topics are deprioritised, not blocked.
         # Below `high`, pure information on them (no action, decision,
         # deadline, or goal link) is suppressed; everything else on them
@@ -1424,8 +1433,6 @@ class LookEngine:
                            f"{tune['signal']}")
         elif tune is not None and tune.get("id") is not None:
             report.decisions.append(tune["id"])
-        if window not in ("urgent", "lookback"):
-            self._decay_tunes()
         for c in coverage_lines:
             self.state.mark_coverage_announced(c["source"])
         for rem in reminders:

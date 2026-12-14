@@ -24,7 +24,8 @@ SKILL_DESCRIPTION = (
 
 COMMAND_ARGS_HINT = (
     "[status|pending|decide|approve <id>|decline <id>|log [today|week]|"
-    "permits|feedback <id> <handled|not_useful|never> [topic]|"
+    "permits|feedback <id> <handled|not_useful|useful|never> [topic]|"
+    "undo [id]|autotune <soft|ask|off>|"
     "goal <text>|ungoal <text>|never <topic>|tell <topic>|"
     "permit <category>|unpermit <category>|more|less|off|"
     "quiet <HH:MM-HH:MM|off>|pause <YYYY-MM-DD>|resume]"
