@@ -369,16 +369,24 @@ Implemented all three roadmap waves on top of the verified v1 skeleton:
   `/proactivity status`, and Linear/HubSpot/Slack presets in
   `docs/connectors.md`.
 - **Native `SlackAdapter` (#47).** Added stdlib `proactivity/adapters/slack_web.py`
-  reusing `SLACK_BOT_TOKEN` (`xoxb-...`), polling watched channels and
-  thread replies, verifying top-level and reply messages via `fetch()`,
-  and fingerprinting channel heads in `proactivity-urgent-monitor.py`.
+  reusing `SLACK_BOT_TOKEN` (`xoxb-...`), polling watched channels with
+  bounded `next_cursor` pagination (`max_pages`), tracking active
+  threads in `slack_active_threads` (default 7-day lookback) so replies
+  in pre-existing threads are captured across looks, verifying top-level
+  and reply messages via `fetch()`, and fingerprinting channel heads in
+  `proactivity-urgent-monitor.py`.
 - **Native `HubSpotAdapter` (#48).** Added stdlib `proactivity/adapters/hubspot_crm.py`
   using Private App Bearer token `HUBSPOT_ACCESS_TOKEN`, polling and
   verifying CRM v3 deals/tasks/tickets, surfacing approaching deal close
-  dates and open tasks in `upcoming()`, and fingerprinting latest
-  modified records in `proactivity-urgent-monitor.py`.
+  dates (filtering closed deals via `hs_is_closed`/`hs_is_closed_won`
+  across custom pipelines as well as `closed_deal_stages`) and open
+  tasks in `upcoming()`, and fingerprinting latest modified records in
+  `proactivity-urgent-monitor.py`.
 - **Urgent lane coverage for MCP/tool sources (#44).** Added
   `source_fingerprints` table in `state.db`, `proactivity_urgent_fingerprint`
-  tool, optional supervised gateway refresh loop via `ctx.spawn_task`,
-  monitor-script reading of `source_fingerprints`, and per-source
-  `urgent_coverage` reporting in `/proactivity status`.
+  tool, a daemon `threading.Thread` refresh loop (stopped cleanly on
+  `ctx.on_unload`, so it starts reliably from Hermes's synchronous
+  plugin-loader thread and never blocks the gateway asyncio loop),
+  monitor-script reading of `source_fingerprints`, and truthful
+  per-source `urgent_coverage` reporting in `/proactivity status`
+  (showing `last_refreshed` only after a successful refresh).

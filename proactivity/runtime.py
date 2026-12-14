@@ -8,8 +8,8 @@ the run log and reported as an error string, never raised into the host.
 
 from __future__ import annotations
 
-import asyncio
 import json
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +36,8 @@ class PluginRuntime:
         self.state = StateStore(self.config.state_db_path)
         self.prefs_file = PreferencesFile(self.config.preferences_path)
         self.preferences = self.prefs_file.load()
-        self.adapters = build_adapters(self.config, ctx=ctx)
+        self.adapters = build_adapters(
+            self.config, ctx=ctx, state=self.state)
         transport = hermes_transport(ctx) if ctx is not None else None
         self.router = DeliveryRouter(
             transport=transport,
@@ -73,11 +74,14 @@ class PluginRuntime:
         )
         self.cron_backend = None
         self.cron_lines: list[str] = []
+        self._fp_stop = threading.Event()
+        self._fp_thread: Optional[threading.Thread] = None
 
     # -- lifecycle -----------------------------------------------------------
 
     def start(self) -> None:
-        """Baseline sources at first start and register cron triggers.
+        """Baseline sources at first start, register cron triggers, and
+        start the background MCP/tool fingerprint refresher if needed.
         Called once from register(ctx)."""
         now = time.time()
         for name in self.adapters:
@@ -88,17 +92,20 @@ class PluginRuntime:
                 self.ctx, self.config, self.state)
             for line in self.cron_lines:
                 self.state.log("info", "cron_registration", line)
-            self._maybe_start_fingerprint_task()
+        self._maybe_start_fingerprint_thread()
 
-    def _maybe_start_fingerprint_task(self) -> None:
-        """Start a supervised gateway background task that refreshes
-        MCP/tool urgent fingerprints into state.db (#44) when running
-        inside an active asyncio loop."""
+    def _maybe_start_fingerprint_thread(self) -> None:
+        """Run periodic MCP/tool urgent fingerprint refreshes on a daemon
+        thread stopped via `close()` (bound to `ctx.on_unload`).
+
+        Hermes runs `register(ctx)` on a synchronous loader thread with no
+        running asyncio loop, and `ctx.call_mcp` is synchronous (blocking
+        for up to its timeout). A daemon thread works reliably from the
+        loader thread and never stalls the gateway event loop (PR #49).
+        """
         if not self.config.urgent.get("enabled"):
             return
-        spawn = getattr(self.ctx, "spawn_task", None) \
-            if self.ctx is not None else None
-        if not callable(spawn):
+        if self._fp_thread is not None and self._fp_thread.is_alive():
             return
         has_monitored_connector = any(
             callable(getattr(a, "fingerprint", None))
@@ -107,24 +114,32 @@ class PluginRuntime:
         )
         if not has_monitored_connector:
             return
-        interval = max(
-            60.0, float(self.config.urgent.get("interval_minutes", 15)) * 60.0)
+        interval = float(
+            self.config.urgent.get(
+                "fingerprint_interval_seconds",
+                max(60.0, float(
+                    self.config.urgent.get("interval_minutes", 15)) * 60.0),
+            )
+        )
+        self._fp_stop.clear()
 
-        async def _loop() -> None:
-            while True:
+        def _worker() -> None:
+            while not self._fp_stop.is_set():
                 try:
                     self.refresh_urgent_fingerprints()
                 except Exception as exc:
-                    self.state.log("warning", "urgent_fingerprint_failed",
-                                   str(exc))
-                await asyncio.sleep(interval)
+                    try:
+                        self.state.log(
+                            "warning", "urgent_fingerprint_failed", str(exc))
+                    except Exception:
+                        pass
+                if self._fp_stop.wait(interval):
+                    break
 
-        try:
-            asyncio.get_running_loop()
-            spawn(_loop(), name="proactivity:urgent-fingerprints")
-        except RuntimeError:
-            # No running event loop (e.g., synchronous CLI startup).
-            pass
+        self._fp_thread = threading.Thread(
+            target=_worker, name="proactivity-urgent-fingerprints",
+            daemon=True)
+        self._fp_thread.start()
 
     def refresh_urgent_fingerprints(self) -> dict[str, str]:
         """Refresh plugin-side fingerprints for MCP/tool connectors into
@@ -149,9 +164,12 @@ class PluginRuntime:
         return updated
 
     def close(self) -> None:
-        """Release the state store. Bound to ctx.on_unload so a
-        plugin reload or profile teardown does not leak the SQLite
-        connection (issue #24)."""
+        """Stop background threads and release the state store. Bound to
+        ctx.on_unload so a plugin reload or profile teardown does not leak
+        threads or SQLite connections (issues #24, #44)."""
+        self._fp_stop.set()
+        if self._fp_thread is not None and self._fp_thread.is_alive():
+            self._fp_thread.join(timeout=2.0)
         try:
             self.state.close()
         except Exception:
@@ -173,6 +191,7 @@ class PluginRuntime:
         urgent_passthrough: list[str] = []
         urgent_coverage: dict[str, str] = {}
         source_costs: dict[str, str] = {}
+        fp_meta = self.state.list_source_fingerprint_meta()
         for name, adapter in self.adapters.items():
             est = getattr(adapter, "estimated_calls_per_look", None)
             source_costs[name] = est() if callable(est) else "1 poll"
@@ -180,7 +199,16 @@ class PluginRuntime:
                 urgent_coverage[name] = "direct" if urgent_enabled else "off"
             elif callable(getattr(adapter, "fingerprint", None)):
                 if urgent_enabled and getattr(adapter, "urgent_monitor", False):
-                    urgent_coverage[name] = "gateway_fingerprint"
+                    meta = fp_meta.get(name)
+                    if meta and meta.get("updated_ts"):
+                        ts_iso = datetime.fromtimestamp(
+                            meta["updated_ts"], tz=timezone.utc
+                        ).strftime("%Y-%m-%d %H:%M UTC")
+                        urgent_coverage[name] = (
+                            f"gateway_fingerprint (last_refreshed: {ts_iso})")
+                    else:
+                        urgent_coverage[name] = (
+                            "gateway_fingerprint_pending (not yet refreshed)")
                 else:
                     urgent_coverage[name] = "scheduled_only"
             elif name in ("email", "calendar", "slack", "hubspot"):

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -59,7 +60,7 @@ def _slack_ts_to_float(ts: Any) -> float:
 class SlackAdapter(SourceAdapter):
     name = "slack"
 
-    def __init__(self, settings: dict):
+    def __init__(self, settings: dict, state=None):
         self.token_env = str(settings.get("token_env", "SLACK_BOT_TOKEN"))
         self.channels = [str(c).strip() for c in (settings.get("channels") or [])
                          if str(c).strip()]
@@ -72,6 +73,15 @@ class SlackAdapter(SourceAdapter):
         }
         self.base_url = str(
             settings.get("base_url", "https://slack.com/api")).rstrip("/")
+        self.max_pages = max(1, int(settings.get("max_pages", 10)))
+        self.thread_lookback_days = float(
+            settings.get("thread_lookback_days", 7.0))
+        self.max_active_threads = max(
+            1, int(settings.get("max_active_threads", 50)))
+        self._state = state
+        # In-memory active-thread fallback when instantiated without StateStore.
+        self._mem_threads: dict[str, dict[str, float]] = {}
+        self.last_overflow: int = 0
         # Test seam: callable(api_method, params_dict) -> parsed JSON dict.
         self._request = settings.get("_request")
         self._user_cache: dict[str, str] = {}
@@ -229,11 +239,62 @@ class SlackAdapter(SourceAdapter):
                     chans.append(cid)
         return chans
 
+    def _record_thread(self, channel_id: str, thread_ts: str,
+                       activity_ts: float) -> None:
+        if self._state is not None:
+            self._state.record_slack_thread(
+                channel_id, thread_ts, activity_ts)
+        else:
+            chan_map = self._mem_threads.setdefault(channel_id, {})
+            prev = chan_map.get(thread_ts, 0.0)
+            if activity_ts > prev:
+                chan_map[thread_ts] = activity_ts
+
+    def _list_active_threads(self, channel_id: str,
+                             min_activity_ts: float) -> list[str]:
+        if self._state is not None:
+            return self._state.list_slack_threads(
+                channel_id, min_activity_ts, limit=self.max_active_threads)
+        chan_map = self._mem_threads.get(channel_id, {})
+        pruned = {
+            ts: act for ts, act in chan_map.items() if act >= min_activity_ts
+        }
+        self._mem_threads[channel_id] = pruned
+        ordered = sorted(pruned.items(), key=lambda kv: kv[1], reverse=True)
+        return [ts for ts, _act in ordered[:self.max_active_threads]]
+
+    def _paginated_messages(self, method: str, base_params: dict
+                            ) -> list[dict]:
+        """Follow Slack's `response_metadata.next_cursor` up to
+        `self.max_pages` so busy channels do not silently drop older
+        messages between looks (PR #49)."""
+        all_msgs: list[dict] = []
+        cursor: Optional[str] = None
+        for page in range(self.max_pages):
+            params = dict(base_params)
+            if cursor:
+                params["cursor"] = cursor
+            data = self._api(method, params)
+            all_msgs.extend(data.get("messages") or [])
+            meta = data.get("response_metadata") or {}
+            next_cursor = str(meta.get("next_cursor") or "").strip()
+            if not next_cursor:
+                return all_msgs
+            cursor = next_cursor
+            if page + 1 == self.max_pages:
+                self.last_overflow += 1
+        return all_msgs
+
     def poll(self, since: float) -> list[Item]:
+        self.last_overflow = 0
         items: list[Item] = []
         seen_ids: set[str] = set()
+        min_thread_ts = (
+            float(since) - self.thread_lookback_days * 86400.0
+            if float(since) > 0.0 else 0.0
+        )
         for cid in self._target_channels():
-            data = self._api(
+            messages = self._paginated_messages(
                 "conversations.history",
                 {
                     "channel": cid,
@@ -242,39 +303,60 @@ class SlackAdapter(SourceAdapter):
                     "limit": 100,
                 },
             )
-            messages = data.get("messages") or []
+            fresh_parent_latest: dict[str, float] = {}
             for msg in messages:
+                parent_ts = str(msg.get("ts") or "")
+                if parent_ts:
+                    latest_reply = _slack_ts_to_float(msg.get("latest_reply"))
+                    activity = max(_slack_ts_to_float(parent_ts), latest_reply)
+                    fresh_parent_latest[parent_ts] = latest_reply
+                    if self.include_threads:
+                        self._record_thread(cid, parent_ts, activity)
                 if not self._should_skip(msg):
                     item = self._to_item(cid, msg)
                     if item.timestamp > since and item.source_id not in seen_ids:
                         seen_ids.add(item.source_id)
                         items.append(item)
-                # Walk thread replies when a parent message has replies.
-                if self.include_threads and int(msg.get("reply_count") or 0) > 0:
-                    parent_ts = str(msg["ts"])
-                    latest_reply = _slack_ts_to_float(msg.get("latest_reply"))
-                    if latest_reply and latest_reply <= since:
+
+            if not self.include_threads:
+                continue
+
+            # Walk replies for BOTH newly seen parents AND pre-existing
+            # active threads tracked within `thread_lookback_days`, so
+            # replies to older threads are never missed (PR #49).
+            tracked_threads = self._list_active_threads(cid, min_thread_ts)
+            for parent_ts in tracked_threads:
+                if parent_ts in fresh_parent_latest:
+                    latest_reply = fresh_parent_latest[parent_ts]
+                    if latest_reply == 0.0 or latest_reply <= since:
                         continue
-                    rep_data = self._api(
-                        "conversations.replies",
-                        {
-                            "channel": cid,
-                            "ts": parent_ts,
-                            "oldest": f"{float(since):.6f}",
-                            "inclusive": "false",
-                            "limit": 100,
-                        },
-                    )
-                    for reply in rep_data.get("messages") or []:
-                        if str(reply.get("ts")) == parent_ts:
-                            continue
-                        if self._should_skip(reply):
-                            continue
-                        r_item = self._to_item(cid, reply, thread_ts=parent_ts)
-                        if r_item.timestamp > since \
-                                and r_item.source_id not in seen_ids:
-                            seen_ids.add(r_item.source_id)
-                            items.append(r_item)
+                replies = self._paginated_messages(
+                    "conversations.replies",
+                    {
+                        "channel": cid,
+                        "ts": parent_ts,
+                        "oldest": f"{float(since):.6f}",
+                        "inclusive": "false",
+                        "limit": 100,
+                    },
+                )
+                max_reply_ts = 0.0
+                for reply in replies:
+                    r_ts_str = str(reply.get("ts") or "")
+                    if r_ts_str == parent_ts:
+                        continue
+                    r_ts = _slack_ts_to_float(r_ts_str)
+                    if r_ts > max_reply_ts:
+                        max_reply_ts = r_ts
+                    if self._should_skip(reply):
+                        continue
+                    r_item = self._to_item(cid, reply, thread_ts=parent_ts)
+                    if r_item.timestamp > since \
+                            and r_item.source_id not in seen_ids:
+                        seen_ids.add(r_item.source_id)
+                        items.append(r_item)
+                if max_reply_ts > 0.0:
+                    self._record_thread(cid, parent_ts, max_reply_ts)
         return items
 
     def fetch(self, source_id: str) -> Optional[Item]:

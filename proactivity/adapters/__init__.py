@@ -28,7 +28,7 @@ __all__ = [
 ]
 
 
-def build_adapters(config: Config, ctx=None) -> dict[str, SourceAdapter]:
+def build_adapters(config: Config, ctx=None, state=None) -> dict[str, SourceAdapter]:
     """The local tasks adapter is always on. Calendar (CalDAV), email
     (IMAP), Slack (bot token), HubSpot (service key), MCP sources
     (type='mcp' or 'server' set), and Hermes plugin tool sources
@@ -49,7 +49,7 @@ def build_adapters(config: Config, ctx=None) -> dict[str, SourceAdapter]:
             adapters[name] = ToolAdapter(name, settings, ctx=ctx, tz=tz)
         elif adapter_type == "slack" or (
                 not adapter_type and name == "slack"):
-            adapters[name] = SlackAdapter(settings)
+            adapters[name] = SlackAdapter(settings, state=state)
         elif adapter_type == "hubspot" or (
                 not adapter_type and name == "hubspot"):
             hs_cfg = dict(settings)

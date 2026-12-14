@@ -25,6 +25,7 @@ from .base import Item, SourceAdapter, SourceUnavailable
 _OBJECT_PROPS: dict[str, list[str]] = {
     "deals": [
         "dealname", "dealstage", "amount", "closedate",
+        "hs_is_closed", "hs_is_closed_won",
         "hs_lastmodifieddate", "hubspot_owner_id",
     ],
     "tasks": [
@@ -270,7 +271,13 @@ class HubSpotAdapter(SourceAdapter):
                 "value": search_start_ms,
                 "highValue": search_end_ms,
             }] + self._owner_filter()
-            if obj_type == "tasks":
+            if obj_type == "deals":
+                filters.append({
+                    "propertyName": "hs_is_closed",
+                    "operator": "NEQ",
+                    "value": "true",
+                })
+            elif obj_type == "tasks":
                 filters.append({
                     "propertyName": "hs_task_status",
                     "operator": "NEQ",
@@ -286,6 +293,9 @@ class HubSpotAdapter(SourceAdapter):
             for rec in data.get("results") or []:
                 props = rec.get("properties") or {}
                 if obj_type == "deals":
+                    if str(props.get("hs_is_closed") or "").strip().lower() == "true" \
+                            or str(props.get("hs_is_closed_won") or "").strip().lower() == "true":
+                        continue
                     stage = str(props.get("dealstage") or "").strip().lower()
                     if stage in self.closed_deal_stages:
                         continue
