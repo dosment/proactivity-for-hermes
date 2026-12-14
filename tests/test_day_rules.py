@@ -31,6 +31,11 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(parse_days("mon, tue"), [1, 2])
         with self.assertRaises(ValueError):
             parse_days(["funday"])
+        with self.assertRaises(ValueError):
+            parse_days(["monolith"])
+        with self.assertRaises(ValueError):
+            parse_days([True])
+        self.assertEqual(parse_days(["Tues", "THURSDAY", 0]), [0, 2, 4])
 
     def test_cron_fields_are_numeric_and_canonical(self):
         self.assertEqual(cron_days(WEEKDAYS), "1-5")
@@ -161,6 +166,19 @@ class WeekendSkipTests(unittest.TestCase):
         self.clock[0] = datetime(2026, 12, 19, 3, 0, tzinfo=ZoneInfo("UTC")
                                  ).astimezone(CHI)
         self.assertFalse(self.fx.engine._day_excluded("evening"))
+
+    def test_predicate_is_pure_and_dry_run_logs_nothing(self):
+        self.clock[0] = datetime(2026, 12, 19, 9, tzinfo=CHI)  # Sat
+        self.assertTrue(self.fx.engine._day_excluded("morning"))
+        self.assertEqual(self.fx.state.run_log(), [])
+        self.fx.router.dry_run = True
+        report = self.fx.engine.run_look("morning", judge=judge)
+        self.assertTrue(report.deferred_day_rule)
+        self.assertEqual(self.fx.state.run_log(), [])
+        self.fx.router.dry_run = False
+        self.fx.engine.run_look("morning", judge=judge)
+        self.assertEqual([r["event"] for r in self.fx.state.run_log()],
+                         ["look_skipped_day_rule"])
 
     def test_lookback_ignores_day_rules(self):
         self.clock[0] = datetime(2026, 12, 19, 9, tzinfo=CHI)

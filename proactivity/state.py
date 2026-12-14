@@ -1033,10 +1033,16 @@ class StateStore:
                 " ORDER BY ts",
                 (float(cutoff),),
             ).fetchall()
+        from .gates import normalize_topic
         out: dict[str, dict[str, Any]] = {}
         for r in rows:
-            entry = out.setdefault(r["topic"], {
-                "topic": r["topic"], "sources": [], "not_useful": 0,
+            # Normalized on read too, so rows stored before topics were
+            # normalized group with new ones.
+            topic = normalize_topic(r["topic"])
+            if not topic:
+                continue
+            entry = out.setdefault(topic, {
+                "topic": topic, "sources": [], "not_useful": 0,
                 "handled": 0, "useful": 0, "never": 0,
                 "delivered_ids": []})
             fb = r["feedback"]
