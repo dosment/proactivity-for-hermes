@@ -256,4 +256,6 @@ state access and an import test that loads the plugin the way Hermes'
 loader does.
 
 Design notes and the assumptions made where the Hermes plugin surface
-is underdocumented live in `DECISIONS.md`.
+is underdocumented live in `DECISIONS.md`. For adding new sources (via
+MCP, native Hermes plugin tools, or a custom Python `SourceAdapter`),
+see `docs/connectors.md`.
