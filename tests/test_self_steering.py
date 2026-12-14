@@ -359,6 +359,92 @@ class RuntimeTests(unittest.TestCase):
             "## Settings\n- auto_tune: bogus\n").auto_tune, "soft")
 
 
+class ReviewFixTests(unittest.TestCase):
+    def test_escalation_respects_window_and_useful(self):
+        s = SteeringFixture()
+        try:
+            s.not_useful()
+            s.look()
+            s.fx.state._conn.execute(
+                "UPDATE delivered_feedback SET ts = ?", (time.time() - 120,))
+            s.fx.state._conn.execute(
+                "UPDATE preference_changes SET ts = ?", (time.time() - 60,))
+            s.not_useful()
+            s.not_useful(n=3, feedback="useful")
+            self.assertIsNone(s.look(window="afternoon").tune)
+            # Old marks outside 30 days do not count toward escalation.
+            s.fx.state._conn.execute(
+                "UPDATE preference_changes SET ts = ?",
+                (time.time() - 200 * 86400,))
+            s.fx.state._conn.execute(
+                "UPDATE delivered_feedback SET ts = ?",
+                (time.time() - 100 * 86400,))
+            s.not_useful(n=2)
+            self.assertIsNone(s.look(window="evening").tune)
+        finally:
+            s.cleanup()
+
+    def test_manual_remove_less_marks_change_undone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = PluginRuntime(ctx=None, config=Config(data_dir=Path(tmp)))
+            try:
+                rt.prefs_file.update("add_less", "a topic")
+                old = rt.state.add_preference_change(
+                    "add_less", "b topic", origin="auto", status="active")
+                cid = rt.state.add_preference_change(
+                    "add_less", "a topic", origin="auto", status="active")
+                rt.tool_update_preferences(
+                    {"action": "remove_less", "value": "A topic"})
+                self.assertEqual(
+                    rt.state.get_preference_change(cid)["status"], "undone")
+                out = json.loads(rt.tool_undo_tune({}))
+                self.assertEqual(out["undone"], old)
+            finally:
+                rt.close()
+
+    def test_log_sections_stay_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = PluginRuntime(ctx=None, config=Config(data_dir=Path(tmp)))
+            try:
+                rt.state.add_preference_change(
+                    "add_less", "x", origin="auto", status="active")
+                text = json.loads(rt.tool_activity_log(
+                    {"period": "today"}))["summary_text"]
+                lines = text.splitlines()
+                self.assertLess(lines.index(
+                    "- No looks recorded in this period."),
+                    lines.index("Preference changes:"))
+            finally:
+                rt.close()
+
+    def test_mixed_case_topics_group_on_read(self):
+        s = SteeringFixture()
+        try:
+            did = s.fx.state.record_delivered("information", "x", "chat")
+            for t in ("HubSpot Tickets", "hubspot tickets.", "hubspot tickets"):
+                s.fx.state.record_feedback(did, "not_useful", topic=t)
+            pats = s.fx.state.feedback_patterns(30)
+            self.assertEqual(pats[0]["topic"], "hubspot tickets")
+            self.assertEqual(pats[0]["not_useful"], 3)
+        finally:
+            s.cleanup()
+
+    def test_resolve_refreshes_level_before_checking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = PluginRuntime(ctx=None, config=Config(data_dir=Path(tmp)))
+            try:
+                rt.prefs_file.update("set_level", "low")  # hand edit
+                pid = rt.state.add_pending(
+                    "update_preference", "q",
+                    {"category": "update_preference",
+                     "operation": "set_level", "value": "low"})
+                out = json.loads(rt.tool_resolve_pending(
+                    {"id": pid, "decision": "approve"}))
+                self.assertIn("only lower", out["error"])
+            finally:
+                rt.close()
+
+
 class MigrationTests(unittest.TestCase):
     def test_old_delivered_tables_gain_topic_and_source(self):
         with tempfile.TemporaryDirectory() as tmp:
