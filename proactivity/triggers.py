@@ -440,13 +440,12 @@ def resolve_scripts_dir(ctx=None, config: Optional[Config] = None) -> Optional[P
     """Locate the profile's `<HERMES_HOME>/scripts` directory where
     Hermes requires cron monitor scripts to live (issue #30).
 
-    Resolves from ctx.state.data_dir (profile-scoped under
-    <HERMES_HOME>/plugin-data/<ns>) or a config.data_dir under
-    plugin-data. When config.data_dir is an arbitrary path outside
-    plugin-data (such as unit tests using a temp directory), only falls
-    back to HERMES_HOME if config.data_dir actually lives under
-    HERMES_HOME — preventing tests on a live Hermes host from writing
-    into the operator's real $HERMES_HOME/scripts/.
+    Resolves from `ctx.state.data_dir` (profile-scoped under
+    `<HERMES_HOME>/plugin-data/<ns>`) or a `config.data_dir` under
+    `plugin-data`. Returns None for standalone data dirs outside
+    `plugin-data` (such as unit tests using a temp directory, even when
+    `TMPDIR` itself lives inside `$HERMES_HOME`), so tests never touch a
+    live `$HERMES_HOME/scripts/`.
     """
     if ctx is not None:
         state = getattr(ctx, "state", None)
@@ -458,14 +457,6 @@ def resolve_scripts_dir(ctx=None, config: Optional[Config] = None) -> Optional[P
     if config is not None:
         if config.data_dir.parent.name == "plugin-data":
             return config.data_dir.parent.parent / "scripts"
-        hermes_home = os.environ.get("HERMES_HOME")
-        if hermes_home:
-            home = Path(hermes_home).expanduser().resolve()
-            try:
-                config.data_dir.expanduser().resolve().relative_to(home)
-                return home / "scripts"
-            except ValueError:
-                return None
         return None
     hermes_home = os.environ.get("HERMES_HOME")
     if hermes_home:

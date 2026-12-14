@@ -340,14 +340,22 @@ class HermesReviewFixesTests(unittest.TestCase):
             cfg = Config(data_dir=Path(test_data))
             with mock.patch.dict(
                     os.environ, {"HERMES_HOME": fake_home}, clear=False):
-                # Standalone temp data_dir outside HERMES_HOME must NOT
-                # resolve to $HERMES_HOME/scripts.
+                # Standalone temp data_dir outside plugin-data must NOT
+                # resolve to $HERMES_HOME/scripts — even when TMPDIR itself
+                # lives inside $HERMES_HOME (e.g. /opt/data/cache/scratch).
                 self.assertIsNone(resolve_scripts_dir(None, cfg))
-                # A data_dir under HERMES_HOME DOES resolve to scripts/.
-                inside = Config(data_dir=Path(fake_home) / "custom-data")
+                nested_tmp = Config(
+                    data_dir=Path(fake_home) / "cache" / "scratch" / "tmp123")
+                self.assertIsNone(resolve_scripts_dir(None, nested_tmp))
+                nested_ctx = SimpleNamespace(
+                    state=SimpleNamespace(data_dir=str(nested_tmp.data_dir)))
+                self.assertIsNone(resolve_scripts_dir(nested_ctx, nested_tmp))
+                # A real plugin-data dir (via ctx or config) DOES resolve.
+                profile_cfg = Config(
+                    data_dir=Path(fake_home) / "plugin-data" / "agent-plugin-proactivity-1234")
                 self.assertEqual(
-                    resolve_scripts_dir(None, inside),
-                    Path(fake_home).resolve() / "scripts")
+                    resolve_scripts_dir(None, profile_cfg),
+                    Path(fake_home) / "scripts")
                 # A profile ctx.state.data_dir under plugin-data resolves
                 # to its own profile's scripts/ regardless of HERMES_HOME.
                 profile_ctx = SimpleNamespace(
