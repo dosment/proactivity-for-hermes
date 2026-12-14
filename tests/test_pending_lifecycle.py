@@ -89,8 +89,7 @@ class PendingLifecycleTests(unittest.TestCase):
         done = self._park(event("e2"))
         self.adapter.remove("e1")
         finished = event("e2", status="done")
-        self.adapter.set_item(finished)
-        self.fx.state.mark_seen(finished)  # content change already seen
+        self.adapter.set_item(finished)  # done also changes the hash
         report = self.fx.engine.run_look("morning")
         self.assertEqual(sorted(report.expired), sorted([gone, done]))
         self.assertEqual(self.fx.state.get_pending(gone)["expired_reason"],
@@ -165,10 +164,45 @@ class PendingLifecycleTests(unittest.TestCase):
 
     def test_low_level_reminders_count_against_cap(self):
         self.fx.preferences.level = "low"
-        for sid in ("e1", "e2", "e3"):
-            self._park(event(sid))
+        far = self._park(event("e1", starts_in=30 * 3600))
+        soon = self._park(event("e2", starts_in=2 * 3600))
+        mid = self._park(event("e3", starts_in=10 * 3600))
         report = self.fx.engine.run_look("morning")
-        self.assertEqual(len(report.reminded), 2)
+        self.assertEqual(report.reminded, [soon, mid])
+        self.assertNotIn(far, report.reminded)
+
+    def test_low_level_keeps_a_slot_for_new_work(self):
+        self.fx.preferences.level = "low"
+        for sid in ("e1", "e2"):
+            self._park(event(sid))
+        new = Item(source="fake", source_id="n1", timestamp=2e12,
+                   kind="task", payload={"title": "New", "status": "open"})
+        self.adapter.set_item(new)
+        self.fx.state.set_watermark("fake", 1e12)
+
+        def judge(brief):
+            from proactivity.gates import Candidate
+            return [Candidate(kind="decision", summary="New thing",
+                              evidence=[Item.from_dict(brief["items"][0])])]
+        report = self.fx.engine.run_look("morning", judge=judge)
+        self.assertEqual(len(report.reminded), 1)
+        self.assertEqual(report.delivered, ["New thing"])
+
+    def test_closed_hubspot_deal_counts_as_completed(self):
+        deal = Item(source="fake", source_id="d1", timestamp=2000.0,
+                    kind="deal", payload={"title": "Deal",
+                                          "stage": "appointmentscheduled",
+                                          "starts_at": time.time() + 3600})
+        pid = self._park(deal)
+        closed = Item(source="fake", source_id="d1", timestamp=2001.0,
+                      kind="deal", payload={"title": "Deal",
+                                            "stage": "closedwon",
+                                            "starts_at": time.time() + 3600})
+        self.adapter.set_item(closed)
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.expired, [pid])
+        self.assertEqual(self.fx.state.get_pending(pid)["expired_reason"],
+                         "completed")
 
     def test_reminder_lines_survive_finalize(self):
         pid = self._park(event())

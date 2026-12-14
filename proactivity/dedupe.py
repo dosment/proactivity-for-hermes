@@ -113,15 +113,32 @@ def items_match(a: dict, b: dict,
 
 
 def summary_similarity(a: str, b: str) -> float:
-    ta, tb = set(tokens(a)), set(tokens(b))
+    ta = {_stem(t) for t in tokens(a)}
+    tb = {_stem(t) for t in tokens(b)}
     if not ta or not tb:
         return 0.0
     return len(ta & tb) / len(ta | tb)
 
 
+MIN_TEXT_OVERLAP = 4
+TEXT_OVERLAP_SHARE = 0.5
+
+
+def _text_echoes_summary(text_toks: list[str], summary: str) -> bool:
+    """For title-less items (Slack messages): does the message text
+    share enough specific words with a delivered summary? At least
+    MIN_TEXT_OVERLAP distinct words, making up at least half of the
+    message's own meaningful words."""
+    have = {_stem(t) for t in text_toks}
+    if len(have) < MIN_TEXT_OVERLAP:
+        return False
+    shared = have & {_stem(t) for t in tokens(summary)}
+    return len(shared) >= MIN_TEXT_OVERLAP \
+        and len(shared) / len(have) >= TEXT_OVERLAP_SHARE
+
+
 def duplicate_hints(items: list[dict],
-                    delivered: Optional[Iterable[dict]] = None,
-                    now: Optional[float] = None) -> None:
+                    delivered: Optional[Iterable[dict]] = None) -> None:
     """Annotate brief item dicts in place.
 
     Adds `possible_duplicate_of` (dedupe keys of likely same-event items
@@ -144,16 +161,27 @@ def duplicate_hints(items: list[dict],
     if not recent:
         return
     for item in items:
-        title_toks = tokens(_title(item.get("payload") or {}))
-        if not _specific(title_toks):
-            continue
+        payload = item.get("payload") or {}
+        title_toks = tokens(_title(payload))
+        titled = _specific(title_toks)
+        text_toks = [] if titled else tokens(_all_text(payload))
         key = f"{item['source']}:{item['source_id']}"
         for row in recent:
-            refs = row.get("refs") or []
+            refs = [r for r in row.get("refs") or [] if isinstance(r, dict)]
             if any(f"{r.get('source')}:{r.get('source_id')}" == key
-                   for r in refs if isinstance(r, dict)):
+                   for r in refs):
                 continue  # same item re-briefed; normal dedupe covers it
-            if _contains_phrase(tokens(row.get("summary", "")), title_toks):
+            summary = row.get("summary", "")
+            if titled:
+                hit = _contains_phrase(tokens(summary), title_toks)
+            else:
+                # Title-less items (Slack messages) are matched by text,
+                # and only against deliveries from another source.
+                other_source = refs and all(
+                    r.get("source") != item.get("source") for r in refs)
+                hit = bool(other_source) \
+                    and _text_echoes_summary(text_toks, summary)
+            if hit:
                 item["possibly_already_delivered_as"] = row["id"]
                 break
 
@@ -187,6 +215,9 @@ def merge_duplicates(verified: list, deadline_of) -> tuple[list, list[dict]]:
                 continue
             if _sources(vc) & _sources(other):
                 continue  # same source: per-source dedupe owns this
+            a_act, b_act = vc.candidate.action, other.candidate.action
+            if a_act and b_act and a_act != b_act:
+                continue  # two different proposed actions: keep both
             if summary_similarity(vc.candidate.summary,
                                   other.candidate.summary) \
                     >= SUMMARY_SIMILARITY:

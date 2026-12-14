@@ -183,6 +183,9 @@ class GateOutcome:
     changed: list = field(default_factory=list)
 
 
+# HubSpot deals carry closure in `stage`, not `status`.
+CLOSED_STAGES = frozenset({"closedwon", "closedlost"})
+
 DONE_STATUSES = frozenset(
     {"done", "completed", "complete", "cancelled", "canceled", "closed",
      "resolved"})
@@ -230,7 +233,10 @@ def check_pending_evidence(adapters: dict, state,
                 "gone", f"evidence {source}:{source_id} is gone", items)
         items.append(current)
         status = str(current.payload.get("status") or "").strip().lower()
-        if status in DONE_STATUSES and not completed_detail:
+        stage = str(current.payload.get("stage") or "").strip().lower()
+        if stage in CLOSED_STAGES:
+            status = stage
+        if status in DONE_STATUSES | CLOSED_STAGES and not completed_detail:
             completed_detail = (f"evidence {source}:{source_id} is "
                                 f"{status}")
         seen_hash = state.get_seen_hash(f"{source}:{source_id}")
@@ -238,10 +244,12 @@ def check_pending_evidence(adapters: dict, state,
                 and not changed_detail:
             changed_detail = (f"evidence {source}:{source_id} changed "
                               "since the action was parked")
-    if changed_detail:
-        return PendingEvidenceCheck("changed", changed_detail, items)
+    # Completion is checked first: marking an item done also changes
+    # its content hash, and "completed" is the more specific reason.
     if completed_detail:
         return PendingEvidenceCheck("completed", completed_detail, items)
+    if changed_detail:
+        return PendingEvidenceCheck("changed", changed_detail, items)
     return PendingEvidenceCheck("ok", "", items)
 
 
