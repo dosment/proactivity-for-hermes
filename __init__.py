@@ -109,20 +109,22 @@ def register(ctx):
             "status='pending'; pass status='approved' to inspect "
             "slash-approved actions awaiting execution.",
             {"status": {"type": "string",
-                        "enum": ["pending", "approved", "declined",
-                                 "done", "failed"]}},
+                        "enum": ["pending", "approved", "running",
+                                 "declined", "done", "failed"]}},
             [], wrap(runtime.tool_list_pending)),
         _tool(
             "proactivity_resolve_pending",
-            "Record the user's decision on a pending action: approve "
-            "(re-verifies the evidence, returns the action payload "
-            "for you to execute, then call again with done or failed), "
+            "Record the user's decision or execution transition on a "
+            "pending action: approve (re-verifies evidence, returns the "
+            "action payload), claim (atomically moves approved -> "
+            "running so concurrent sessions cannot execute twice), "
             "decline, done, or failed. Transitions are strict and "
-            "atomic: approve and decline only from pending, done and "
-            "failed only from approved.",
+            "atomic: approve/decline from pending, claim from approved, "
+            "done/failed from running or approved.",
             {"id": {"type": "integer"},
              "decision": {"type": "string",
-                          "enum": ["approve", "decline", "done", "failed"]}},
+                          "enum": ["approve", "claim", "decline",
+                                   "done", "failed"]}},
             ["id", "decision"], wrap(runtime.tool_resolve_pending)),
         _tool(
             "proactivity_update_preferences",

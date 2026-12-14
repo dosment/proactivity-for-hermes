@@ -109,7 +109,20 @@ class PluginRuntime:
         # changed the file since the last look (issue #25).
         self.refresh_preferences()
         pending = self.state.list_pending()
-        return _json({
+        urgent_enabled = bool(self.config.urgent.get("enabled", False))
+        urgent_passthrough: list[str] = []
+        if urgent_enabled:
+            raw_email = self.config.adapters.get("email")
+            if isinstance(raw_email, dict) and raw_email.get("host") \
+                    and str(raw_email.get("type", "")).lower() not in ("mcp", "tool"):
+                urgent_passthrough.append(str(raw_email.get(
+                    "password_env", "PROACTIVITY_IMAP_PASSWORD")))
+            raw_cal = self.config.adapters.get("calendar")
+            if isinstance(raw_cal, dict) and raw_cal.get("url") \
+                    and str(raw_cal.get("type", "")).lower() not in ("mcp", "tool"):
+                urgent_passthrough.append(str(raw_cal.get(
+                    "password_env", "PROACTIVITY_CALDAV_PASSWORD")))
+        payload = {
             "data_dir": str(self.config.data_dir),
             "delivery_route": self.config.delivery_route,
             "dry_run": self.config.dry_run,
@@ -122,8 +135,16 @@ class PluginRuntime:
             "adapters": list(self.adapters.keys()),
             "pending_actions": len(pending),
             "held_candidates": len(self.state.list_held()),
+            "urgent_enabled": urgent_enabled,
             "cron": self.cron_lines,
-        })
+        }
+        if urgent_passthrough:
+            payload["urgent_monitor_note"] = (
+                "Add these variables to terminal.env_passthrough in "
+                "~/.hermes/config.yaml so proactivity-urgent-monitor.py "
+                f"can watch remote sources: {', '.join(urgent_passthrough)}"
+            )
+        return _json(payload)
 
     def tool_collect_brief(self, params: dict) -> str:
         window = params.get("window", "morning")
@@ -282,6 +303,24 @@ class PluginRuntime:
                                "pending with decision \"done\" (or "
                                "\"failed\" if execution fails).",
             })
+        if decision == "claim":
+            if not self.state.transition_pending_status(
+                    pending_id, "approved", "running"):
+                current = self.state.get_pending(pending_id)
+                cur_status = current["status"] if current else status
+                return _json({
+                    "error": f"cannot claim action #{pending_id}: "
+                             f"it is {cur_status}, not approved",
+                    "status": cur_status})
+            return _json({
+                "id": pending_id,
+                "status": "running",
+                "action": entry["action"],
+                "instruction": "Execute this action now with your own "
+                               "tools, then call proactivity_resolve_"
+                               "pending with decision \"done\" (or "
+                               "\"failed\" if execution fails).",
+            })
         if decision == "decline":
             if not self.state.transition_pending_status(
                     pending_id, "pending", "declined"):
@@ -293,13 +332,18 @@ class PluginRuntime:
                     "status": cur_status})
             return _json({"id": pending_id, "status": "declined"})
         if decision in ("done", "failed"):
-            if not self.state.transition_pending_status(
-                    pending_id, "approved", decision):
+            # Accept completion from either 'running' (claimed) or
+            # 'approved' (direct single-session execution).
+            won = self.state.transition_pending_status(
+                pending_id, "running", decision) or \
+                self.state.transition_pending_status(
+                    pending_id, "approved", decision)
+            if not won:
                 current = self.state.get_pending(pending_id)
                 cur_status = current["status"] if current else status
                 return _json({
                     "error": f"cannot mark action #{pending_id} {decision}: "
-                             f"it is {cur_status}, not approved",
+                             f"it is {cur_status}, not approved or running",
                     "status": cur_status})
             return _json({"id": pending_id, "status": decision})
         return _json({"error": f"unknown decision: {decision}"})
@@ -490,11 +534,13 @@ class PluginRuntime:
         if callable(inject_fn):
             prompt = (
                 f"Execute approved proactivity action #{pending_id} "
-                f"({summary}): read its action payload from "
-                f"proactivity_list_pending(status='approved'), run it "
-                f"with your tools, then call proactivity_resolve_pending("
-                f"id={pending_id}, decision='done') (or 'failed' if "
-                f"execution fails)."
+                f"({summary}): first call proactivity_resolve_pending("
+                f"id={pending_id}, decision='claim') to claim it "
+                f"atomically (stop if the claim fails because another "
+                f"session already claimed it), run the returned action "
+                f"payload with your tools, then call "
+                f"proactivity_resolve_pending(id={pending_id}, "
+                f"decision='done') (or 'failed' if execution fails)."
             )
             try:
                 injected = bool(inject_fn(prompt))
