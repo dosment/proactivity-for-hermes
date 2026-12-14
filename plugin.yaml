@@ -1,0 +1,20 @@
+name: proactivity
+version: 0.1.0
+description: >-
+  Muse-style proactivity for Hermes Agent: scheduled looks, a quiet
+  look-back after conversations, verification before delivery, and a
+  plain-language preferences and permissions file.
+author: proactivity-for-hermes contributors
+kind: standalone
+provides_tools:
+  - proactivity_status
+  - proactivity_collect_brief
+  - proactivity_submit_candidates
+  - proactivity_list_pending
+  - proactivity_resolve_pending
+  - proactivity_update_preferences
+provides_hooks:
+  - on_session_start
+  - on_session_end
+provides_commands:
+  - proactivity
