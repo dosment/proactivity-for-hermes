@@ -102,11 +102,34 @@ propose it ONLY as a `decision` candidate ("Track this as a goal?")
 with `action: {"category": "add_goal", "description": "Track goal: ..."}`
 so it parks for approval and never lands silently.
 
+If the conversation surfaced a durable fact, decision, or preference
+worth remembering across future looks (not a goal, e.g. "We chose
+Vendor B for Q2" or "Alex moved to the Austin office"), propose it with
+`action: {"category": "save_memory", "description": "Remember: ...", "content": "..."}`.
+`save_memory` parks for approval by default (and may be opted into
+automatic execution via `/proactivity permit save_memory`); once
+approved or permitted, write it using Hermes's built-in `memory` tool
+and mark the action `done`.
+
 Look-back candidates cite the conversation in the `session_id` field
 and carry no `evidence`. They are delivered labelled
 `From our conversation (unverified):`. They are not source-verified, so
 phrase them as what the conversation said, never as freshly checked
 facts.
+
+## In-turn proactivity
+
+When answering the user in a normal live conversation (outside a
+scheduled look):
+- If the conversation itself surfaces an imminent deadline, open
+  commitment, or state change that a later scheduled look would
+  otherwise flag, follow through in the same turn within the same
+  permissions rules: execute permitted benign prep now (or stage the
+  draft), and ask before anything consequential.
+- Record what you captured or resolved so the next scheduled look does
+  not repeat it: add new commitments with `proactivity_upsert_task`,
+  or mark an already-delivered item handled with
+  `proactivity_feedback(delivered_id, "handled")`.
 
 ## Candidate schema
 
@@ -132,10 +155,15 @@ Each candidate is a JSON object:
 - `action`: omit for pure information. `category` decides execution,
   from this fixed vocabulary only:
   - Benign: `file_write`, `calendar_hold`, `create_task`,
-    `update_task`, `draft_reply`, `reminder`, `note`.
+    `update_task`, `draft_reply`, `reminder`, `note`, `save_memory`.
   - Consequential (always park for the user's decision, permit list or
     not): `contact_person`, `send_message`, `spend_money`, `purchase`,
     `delete`, `sign_up`, `irreversible`, `add_goal`.
+  For `prepared` candidates (or actions carrying drafted text/briefings),
+  put the full prepared content in `detail` or `action.content`: the
+  plugin writes it to `<data_dir>/artifacts/<report_id>-<slug>.md` and
+  includes the artifact path in the delivered message so the user
+  receives the prepared work, not just a one-line summary.
   A category outside the vocabulary parks. If the real action is
   consequential, name the consequential category; labelling a send as
   something benign does not make it run, and the plugin parks actions

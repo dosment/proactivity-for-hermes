@@ -390,3 +390,92 @@ Implemented all three roadmap waves on top of the verified v1 skeleton:
   monitor-script reading of `source_fingerprints`, and truthful
   per-source `urgent_coverage` reporting in `/proactivity status`
   (showing `last_refreshed` only after a successful refresh).
+
+## 15. Post-v2 live pass & Muse review gaps, 2026-12-14 (issue #50)
+
+A fresh-pass review against Muse identified four post-v2 gaps: v2
+live-pass lag against real Hermes `v1.0.4`, look-back memory carry-over,
+in-turn proactivity, and prepared-work artifact materialization.
+
+- **4-surface v2 live pass on scratch `HERMES_HOME` (`v1.0.4` / `3158e0779a`).**
+  Exercised all four v2 host surfaces end to end through Hermes's real
+  `PluginManager`, `cron.monitor.check_monitor`, `PluginContext.inject_message`,
+  and `PluginContext.call_mcp`:
+  1. *Urgent monitor & env policy (`build_subprocess_env` / `terminal.env_passthrough`):*
+     - **Real host-only bug caught and fixed:** Hermes's
+       `terminal_backends/local_env_policy.py` places `SLACK_BOT_TOKEN`
+       (along with `EMAIL_PASSWORD` and other Tier-1 platform/bot tokens)
+       in `_ALWAYS_STRIP_FOLDED` and `_HERMES_PROVIDER_ENV_BLOCKLIST`,
+       so Hermes strips `SLACK_BOT_TOKEN` from cron monitor subprocesses
+       **even when listed in `terminal.env_passthrough`** (refusing the
+       passthrough entry under GHSA-rhgp-j443-p4rf). Our previous advice
+       to add `SLACK_BOT_TOKEN` to `terminal.env_passthrough` could never
+       work on live Hermes. Fix: `SlackAdapter` now implements
+       `fingerprint()` with `urgent_monitor=True` by default whenever
+       `channels` is non-empty, so the in-process gateway daemon thread
+       refreshes Slack's channel-head fingerprint into `state.db`
+       (`source_fingerprints`), and `proactivity-urgent-monitor.py` reads
+       `connector:slack:<hash>` without needing `SLACK_BOT_TOKEN` in the
+       subprocess. `tool_status()` now reports `urgent_coverage["slack"]`
+       as `gateway_fingerprint` (not `env_passthrough`) when using
+       `SLACK_BOT_TOKEN`.
+     - Verified non-Tier-1 vars (`PROACTIVITY_CALDAV_PASSWORD`,
+       `PROACTIVITY_IMAP_PASSWORD`, `HUBSPOT_ACCESS_TOKEN`) pass through
+       on single-profile installs and resolve via `terminal.env_passthrough`
+       under multi-profile `agent.secret_scope` (withheld without
+       passthrough, forwarded with passthrough).
+     - Also confirmed Hermes `v1.0.4` assigns a hashed plugin-data path
+       (`ctx.state.data_dir = <HERMES_HOME>/plugin-data/agent-plugin-proactivity-<8hex>`),
+       so `/proactivity status` (or `$PROACTIVITY_DATA_DIR`) is the
+       authoritative way to locate `config.json`.
+  2. *`/proactivity approve <id>` via real `ctx.inject_message`:*
+     - With `plugins.entries.proactivity.allow_gateway_injection: false`
+       (default), Hermes denies injection (`inject_message` returns `False`),
+       the pending action transitions cleanly to `approved`, and the
+       command returns the honest plain-text fallback (`Approved #<id> ...
+       Say 'run #<id>' in chat to execute it.`).
+     - With `allow_gateway_injection: true` and a live gateway injector,
+       Hermes queues a keyless gateway turn targeting `plugin_id="proactivity"`
+       carrying the atomic `claim` instructions (`Approved #<id> ... Queued
+       an agent turn to run it.`).
+  3. *Real `ctx.call_mcp` enforcing `plugins.entries.proactivity.mcp_allowlist`:*
+     - Unlisted server raises Hermes's real `PermissionError`, which
+       `McpAdapter.poll()` converts cleanly into `SourceUnavailable`
+       (fail-closed, never crashes a look).
+     - Allowlisted server passes Hermes's real `mcp_allowlist` check,
+       invokes `tools.mcp.handlers._make_tool_handler`, and normalizes
+       the `{"ok": True, "result": ...}` envelope into `Item`s.
+  4. *Dual monitor-script coexistence & 5-job idempotent restart:*
+     - Both `proactivity-lookback-monitor.py` and
+       `proactivity-urgent-monitor.py` coexist in `<HERMES_HOME>/scripts/`,
+       all five `proactivity-*` cron jobs register cleanly, a simulated
+       restart via a fresh `PluginManager` causes zero cron mutations,
+       and `proactivity-lookback-monitor.py` stays idle-silent across
+       repeated `check_monitor` ticks.
+- **Look-back memory carry-over (`save_memory`).** Added `"save_memory"`
+  to `KNOWN_CATEGORIES` in `proactivity/gates.py` (not in
+  `CONSEQUENTIAL_CATEGORIES`, so it parks for approval by default and
+  runs automatically only if the user opts in via
+  `/proactivity permit save_memory`). `skills/proactivity/SKILL.md`
+  instructs look-back sessions to surface durable facts/preferences/commitments
+  as `save_memory` actions (using Hermes's `memory` tool once approved or
+  permitted), keeping the plugin cleanly decoupled from Hermes's internal
+  memory storage format.
+- **In-turn proactivity (`skills/proactivity/SKILL.md`).** Added an
+  explicit `In-turn proactivity` section to the bundled skill covering
+  the same quiet, helpful follow-through during normal conversation
+  (surfacing related context, preparing the natural next step, flagging
+  a missed conflict/constraint once without nagging, and keeping the
+  same permission bar for external actions).
+- **Prepared-work artifacts (`proactivity/look.py`).** When a surviving
+  `prepared` candidate (or an executed/pending action) carries substantive
+  prepared work in `Candidate.detail` or `action["content"]`, `LookEngine`
+  atomically materializes a markdown file under
+  `<data_dir>/artifacts/<report_id>-<idx>-<slug>.md`, records it in
+  `LookReport.artifacts`, and appends `[artifact: <path>]` to the
+  delivered line (preserved across `proactivity_finalize_report`). Dry
+  runs write nothing, and a failed delivery unlinks newly created
+  artifacts alongside its state rollback. *Host boundary:* Hermes cron
+  delivery and `ctx.post_message` are text/file-path surfaces (not rich
+  hosted cards/spaces), so materializing real markdown files on disk and
+  linking their paths is the honest native equivalent.

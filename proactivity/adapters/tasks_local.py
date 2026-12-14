@@ -122,20 +122,40 @@ class TasksAdapter(SourceAdapter):
                 pass
             raise
 
-    def upsert_task(self, task: dict) -> dict:
-        """Create or update a task, stamping updated_at. Used by the
-        proactivity_upsert_task tool, installs, and tests."""
+    def get_task(self, task_id: str) -> Optional[dict]:
         tasks, _mtime = self._read()
-        task = dict(task)
-        task["updated_at"] = time.time()
+        for existing in tasks:
+            if existing.get("id") == task_id:
+                return dict(existing)
+        return None
+
+    def upsert_task(self, task: dict) -> dict:
+        """Create or update a task, stamping updated_at. When an item
+        with the same id already exists, omitted fields (title, due,
+        notes, status) are preserved; passing None explicitly clears an
+        optional field. Used by proactivity_upsert_task, installs, and
+        tests."""
+        tasks, _mtime = self._read()
+        incoming = dict(task)
+        now = time.time()
         for i, existing in enumerate(tasks):
-            if existing.get("id") == task.get("id"):
-                tasks[i] = task
-                break
-        else:
-            tasks.append(task)
+            if existing.get("id") == incoming.get("id"):
+                merged = dict(existing)
+                for key, val in incoming.items():
+                    if val is None:
+                        merged.pop(key, None)
+                    else:
+                        merged[key] = val
+                merged["updated_at"] = now
+                tasks[i] = merged
+                self._write(tasks)
+                return merged
+        created = {k: v for k, v in incoming.items() if v is not None}
+        created.setdefault("status", "open")
+        created["updated_at"] = now
+        tasks.append(created)
         self._write(tasks)
-        return task
+        return created
 
     def list_tasks(self) -> list[dict]:
         tasks, _mtime = self._read()

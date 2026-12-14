@@ -35,10 +35,14 @@ Bookkeeping rules from the design, tightened by the 2026-12-14 review:
 
 from __future__ import annotations
 
+import os
+import re
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Callable, Optional
 
 from .adapters.base import Item, SourceAdapter
@@ -119,6 +123,9 @@ class LookReport:
     # brief holding their fresh items, so the session can resubmit
     # once against current facts (issue #6).
     follow_up_brief_id: Optional[str] = None
+    # Materialized prepared-work artifact files (issue #50 Finding 4):
+    # [{"summary": str, "path": str}, ...].
+    artifacts: list = field(default_factory=list)
     report_id: str = ""
     text: str = ""                                  # composed message
     # What a cron session must return verbatim as its final response:
@@ -153,6 +160,7 @@ class LookReport:
                 for cand, fresh in self.changed],
             "delivery_failed": self.delivery_failed,
             "dry_run": self.dry_run,
+            "artifacts": self.artifacts,
             "text": self.text,
             "final_response": self.final_response,
         }
@@ -166,7 +174,8 @@ class LookEngine:
                  lookahead_hours: Optional[dict] = None,
                  urgent_overrides_quiet_hours: bool = False,
                  now_fn: Optional[Callable[[], datetime]] = None,
-                 tz=None):
+                 tz=None,
+                 artifacts_dir: Optional[Path] = None):
         self.state = state
         self.adapters = adapters
         self.preferences = preferences
@@ -181,6 +190,7 @@ class LookEngine:
         self.urgent_overrides_quiet_hours = bool(urgent_overrides_quiet_hours)
         self._now_fn = now_fn or datetime.now
         self._tz = tz
+        self.artifacts_dir = Path(artifacts_dir) if artifacts_dir is not None else None
         # window -> brief_id, a convenience so submit can find the
         # persisted brief when the caller does not pass the id.
         self._window_briefs: dict[str, str] = {}
@@ -462,6 +472,42 @@ class LookEngine:
                 self.state.unmark_seen(item.dedupe_key)
                 self.state.rewind_watermark(item.source, item.timestamp - 1e-3)
 
+    @staticmethod
+    def _artifact_content(cand: Candidate) -> str:
+        """Prepared-work body to materialize as an artifact file, if any
+        (issue #50 Finding 4)."""
+        if cand.action and str(cand.action.get("content") or "").strip():
+            return str(cand.action["content"]).strip()
+        if cand.kind == "prepared" and cand.detail.strip():
+            return cand.detail.strip()
+        return ""
+
+    def _write_artifact(self, report_id: str, index: int,
+                        cand: Candidate) -> Optional[Path]:
+        if self.artifacts_dir is None:
+            return None
+        body = self._artifact_content(cand)
+        if not body:
+            return None
+        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        slug = re.sub(r"[^a-z0-9]+", "-", cand.summary.lower()).strip("-")[:40]
+        filename = f"{report_id}-{index}-{slug or 'artifact'}.md"
+        target = self.artifacts_dir / filename
+        doc = f"# {cand.summary}\n\n{body}\n"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.artifacts_dir), prefix=".artifact-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(doc)
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return target
+
     # -- shared tail ------------------------------------------------------------
 
     def _finish(self, window: str, items: list[Item],
@@ -598,15 +644,22 @@ class LookEngine:
         verdicts: list[ActionVerdict] = permits.apply(
             surviving, executor=executor, persist=False)
 
-        # Pre-allocate decision IDs so delivered lines carry short
-        # handles `#<id>` (issue #38). Track newly inserted IDs so a
-        # failed delivery rolls them back cleanly (issue #18).
+        # Pre-allocate decision IDs and materialize prepared-work
+        # artifacts so delivered lines carry both `#<id>` handles (#38)
+        # and artifact file paths (#50 Finding 4). Track newly created
+        # rows/files so a failed delivery rolls them back cleanly (#18).
         decision_pids: dict[int, Optional[int]] = {}
         newly_created_pids: list[int] = []
+        artifact_paths: dict[int, Path] = {}
+        created_artifacts: list[Path] = []
         if not dry:
             for idx, verdict in enumerate(verdicts):
-                if verdict.verdict != "execute" and verdict.candidate.action:
-                    cand = verdict.candidate
+                cand = verdict.candidate
+                art_path = self._write_artifact(report.report_id, idx + 1, cand)
+                if art_path is not None:
+                    artifact_paths[idx] = art_path
+                    created_artifacts.append(art_path)
+                if verdict.verdict != "execute" and cand.action:
                     category = normalize_category(
                         cand.action.get("category", ""))
                     existing = self.state.find_pending(
@@ -633,6 +686,8 @@ class LookEngine:
         execute_verdicts: list[tuple[ActionVerdict, dict]] = []
         for idx, verdict in enumerate(verdicts):
             cand = verdict.candidate
+            art_path = artifact_paths.get(idx)
+            art_suffix = f" [artifact: {art_path}]" if art_path is not None else ""
             if verdict.verdict == "execute":
                 if cand.action:
                     if executor is not None:
@@ -648,7 +703,8 @@ class LookEngine:
                             executor(cand)
                             report.executed.append(cand.summary)
                             line = _format_line(
-                                f"Done: {cand.summary}", verdict.verified)
+                                f"Done: {cand.summary}{art_suffix}",
+                                verdict.verified)
                             lines.append(line)
                             report_entries.append(
                                 {"type": "static", "text": line})
@@ -658,24 +714,27 @@ class LookEngine:
                             "pending_id": None,
                             "summary": cand.summary,
                             "verified": verdict.verified,
+                            "artifact_path": str(art_path) if art_path else None,
                         }
                         execute_verdicts.append((verdict, entry))
                         report_entries.append(entry)
                         if delivery_mode == "final_response":
                             line = _format_line(
                                 f"Approved, not yet run: {cand.summary} "
-                                "(permitted category; not confirmed done)",
+                                "(permitted category; not confirmed done)"
+                                f"{art_suffix}",
                                 verdict.verified)
                         else:
                             line = _format_line(
                                 f"Approved to run: {cand.summary} "
                                 "(permitted category; the session runs it "
-                                "and confirms)",
+                                f"and confirms){art_suffix}",
                                 verdict.verified)
                         lines.append(line)
                 else:
                     delivered_summaries.append(cand.summary)
-                    line = _format_line(cand.summary, verdict.verified)
+                    line = _format_line(
+                        f"{cand.summary}{art_suffix}", verdict.verified)
                     lines.append(line)
                     report_entries.append({"type": "static", "text": line})
             else:
@@ -686,19 +745,20 @@ class LookEngine:
                         line = _format_line(
                             f"Decision needed (#{pid}): {cand.summary} "
                             f"(reply, or /proactivity approve {pid} / "
-                            f"decline {pid})",
+                            f"decline {pid}){art_suffix}",
                             verdict.verified)
                     else:
                         line = _format_line(
                             f"Decision needed: {cand.summary} "
-                            "(reply to approve or decline)",
+                            f"(reply to approve or decline){art_suffix}",
                             verdict.verified)
                     lines.append(line)
                     report_entries.append({"type": "static", "text": line})
                 else:
                     delivered_summaries.append(cand.summary)
                     line = _format_line(
-                        f"Decision needed: {cand.summary}", verdict.verified)
+                        f"Decision needed: {cand.summary}{art_suffix}",
+                        verdict.verified)
                     lines.append(line)
                     report_entries.append({"type": "static", "text": line})
 
@@ -714,14 +774,23 @@ class LookEngine:
 
         if not delivered_ok:
             # Issue #18: a failed delivery consumes nothing. Roll back
-            # any newly created pending rows so retries never duplicate.
+            # any newly created pending rows and artifacts.
             for pid in newly_created_pids:
                 self.state.delete_pending(pid)
+            for art_path in created_artifacts:
+                try:
+                    art_path.unlink()
+                except OSError:
+                    pass
             self.state.log("error", "delivery_failed",
                            f"window={window} report={report.report_id}")
             return report
 
         report.delivered = delivered_summaries
+        report.artifacts = [
+            {"summary": verdicts[idx].candidate.summary, "path": str(path)}
+            for idx, path in sorted(artifact_paths.items())
+        ]
 
         if dry:
             # Issue #11: a dry run reports what would happen and
@@ -844,6 +913,9 @@ class LookEngine:
                 else:
                     line = (f"Approved, not yet run: {summary} "
                             "(permitted category; not confirmed done)")
+                art = entry.get("artifact_path")
+                if art:
+                    line += f" [artifact: {art}]"
                 lines.append(_format_line(line, verified))
             else:
                 lines.append(str(entry.get("text", "")))
