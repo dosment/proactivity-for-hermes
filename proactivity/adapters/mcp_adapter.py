@@ -203,6 +203,17 @@ class _MappedConnectorAdapter(SourceAdapter):
             if k not in ("id", "timestamp", "starts_at", "ends_at", "status")
         }
 
+    def _coverage_origin(self) -> str:
+        return f"the {self.list_tool!r} tool"
+
+    def coverage(self, live: bool = False) -> Optional[dict]:
+        sees = f"what {self._coverage_origin()} returns"
+        if self.list_args:
+            sees += " with " + ", ".join(
+                f"{k}={v}" for k, v in sorted(self.list_args.items()))
+        return {"sees": sees,
+                "cannot_see": "anything that tool does not return"}
+
     def estimated_calls_per_look(self) -> str:
         """Approximate connector API calls per scheduled look (#46)."""
         base = "1 list"
@@ -431,6 +442,9 @@ class McpAdapter(_MappedConnectorAdapter):
                 return call_mcp(self.server, tool, args)
 
         super().__init__(name=name, settings=settings, invoker=_invoke, tz=tz)
+
+    def _coverage_origin(self) -> str:
+        return f"the {self.list_tool!r} tool on MCP server {self.server!r}"
 
 
 class ToolAdapter(_MappedConnectorAdapter):

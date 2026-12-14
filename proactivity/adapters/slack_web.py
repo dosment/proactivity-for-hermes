@@ -90,8 +90,65 @@ class SlackAdapter(SourceAdapter):
         # Test seam: callable(api_method, params_dict) -> parsed JSON dict.
         self._request = settings.get("_request")
         self._user_cache: dict[str, str] = {}
+        self._channel_names: dict[str, str] = {}
+        self._names_failed = False
+        self._names_retry_at = 0.0
         self._bot_user_id: Optional[str] = None
         self._auth_checked = False
+
+    def _channel_label(self, channel_id: str) -> str:
+        return f"#{self._channel_names[channel_id]}" \
+            if self._channel_names.get(channel_id) else channel_id
+
+    _NAME_RETRY_SECONDS = 600.0
+
+    def _resolve_channel_names(self) -> None:
+        """Best-effort conversations.info lookups (needs channels:read /
+        groups:read). Cached; the first failure stops further lookups
+        so status never stalls on an unreachable Slack (issue #60).
+        A missing scope or bad token stops lookups for the life of the
+        process; a transient error is retried after 10 minutes."""
+        if self._names_failed:
+            return
+        if time.time() < self._names_retry_at:
+            return
+        for cid in self.channels:
+            if cid in self._channel_names:
+                continue
+            try:
+                data = self._api("conversations.info", {"channel": cid})
+            except Exception as exc:
+                from ..health import classify_error
+                text = str(exc).lower()
+                if classify_error(exc)[0] == "auth" \
+                        or "missing_scope" in text:
+                    self._names_failed = True
+                else:
+                    self._names_retry_at = \
+                        time.time() + self._NAME_RETRY_SECONDS
+                return
+            name = (data.get("channel") or {}).get("name")
+            self._channel_names[cid] = str(name) if name else ""
+
+    def coverage(self, live: bool = False) -> Optional[dict]:
+        if live:
+            self._resolve_channel_names()
+        labels = [self._channel_label(c) for c in self.channels]
+        n = len(labels)
+        if n:
+            sees = (f"{n} channel{'s' if n != 1 else ''} the bot is in: "
+                    + ", ".join(labels))
+        else:
+            sees = "no channels (none configured)"
+        if self.include_bot_dms:
+            sees += ", plus DMs with the bot"
+        dms = "coworker DMs" if self.include_bot_dms else "DMs"
+        return {
+            "sees": sees,
+            "cannot_see": (f"{dms}, channels the bot has not been invited "
+                           "to (including private ones), and @mentions of "
+                           "you outside the watched channels"),
+        }
 
     def estimated_calls_per_look(self) -> str:
         n = max(1, len(self.channels))

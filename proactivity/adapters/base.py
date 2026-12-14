@@ -77,6 +77,13 @@ class SourceAdapter:
         """
         raise NotImplementedError
 
+    def coverage(self, live: bool = False) -> Optional[dict]:
+        """What this source can and cannot see, in plain language
+        (issue #60): {"sees": str, "cannot_see": str}. `live` allows a
+        cheap, best-effort API lookup (for example resolving channel
+        names); it must never raise. None means no statement."""
+        return None
+
     def upcoming(self, window_start: float, window_end: float) -> list[Item]:
         """Optional look-ahead: return items starting or due inside
         [window_start, window_end], even when unchanged since the

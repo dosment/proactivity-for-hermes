@@ -122,6 +122,16 @@ class HubSpotAdapter(SourceAdapter):
         # Test seam: callable(method, path, body_dict_or_none) -> parsed JSON dict.
         self._request = settings.get("_request")
 
+    def coverage(self, live: bool = False) -> Optional[dict]:
+        owner = (f"owned by owner {self.owner_id}" if self.owner_id
+                 else "for all owners")
+        others = sorted(set(_OBJECT_PROPS) - set(self.objects))
+        cannot = "conversations and email about these records"
+        if others:
+            cannot = f"{', '.join(others)}, and {cannot}"
+        return {"sees": f"{', '.join(self.objects)} {owner}",
+                "cannot_see": cannot}
+
     def estimated_calls_per_look(self) -> str:
         n = len(self.objects)
         return f"~{n}-{2 * n} search + 1 get/verified item"

@@ -275,6 +275,7 @@ class PluginRuntime:
             "pending_actions": len(pending),
             "held_candidates": len(self.state.list_held()),
             "source_health": self._source_health_status(),
+            "coverage": self._coverage_status(),
             "urgent_enabled": urgent_enabled,
             "urgent_coverage": urgent_coverage,
             "cron": self.cron_lines,
@@ -293,6 +294,18 @@ class PluginRuntime:
             return None
         return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime(
             "%Y-%m-%d %H:%M UTC")
+
+    def _coverage_status(self) -> dict:
+        """What each source can and cannot see (issue #60)."""
+        out: dict[str, dict] = {}
+        for name, adapter in self.adapters.items():
+            try:
+                cov = adapter.coverage(live=True)
+            except Exception:
+                cov = None
+            if cov:
+                out[name] = cov
+        return out
 
     def _source_health_status(self) -> dict:
         """Per-source health for status (issue #55): ok / failing /
@@ -623,6 +636,7 @@ class PluginRuntime:
                 "blocked_topics": entry.get("blocked_topics", []),
                 "capped_by_level": int(entry.get("capped_by_level", 0)),
                 "health_notices": entry.get("health_notices", []),
+                "coverage_notes": entry.get("coverage_notes", []),
             }
             timeline.append(item)
             parts = []
@@ -640,6 +654,9 @@ class PluginRuntime:
                 parts.append("source health: " + "; ".join(
                     h.removeprefix("Source health: ")
                     for h in item["health_notices"]))
+            if item["coverage_notes"]:
+                parts.append("coverage note sent for: " + ", ".join(
+                    item["coverage_notes"]))
             counts = []
             if item["dropped"]:
                 counts.append(f"{item['dropped']} dropped")
