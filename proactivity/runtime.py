@@ -18,7 +18,7 @@ from typing import Optional
 from .adapters import build_adapters
 from .config import Config
 from .delivery import DeliveryRouter, hermes_transport
-from .gates import normalize_category
+from .gates import check_pending_evidence, normalize_category
 from .look import LookEngine
 from .preferences import PreferencesFile
 from .state import StateStore
@@ -429,7 +429,16 @@ class PluginRuntime:
 
     def tool_list_pending(self, params: dict) -> str:
         status = str((params or {}).get("status", "pending")).strip().lower()
-        return _json({"pending": self.state.list_pending(status=status)})
+        now = time.time()
+        rows = self.state.list_pending(status=status)
+        for row in rows:
+            # Issue #56: age and deadline, so a stale backlog is visible.
+            age_h = max(0.0, now - float(row["created_ts"])) / 3600.0
+            row["age"] = (f"{age_h:.0f}h" if age_h < 48
+                          else f"{age_h / 24:.0f}d")
+            row["deadline"] = self._iso(row.get("deadline_ts"))
+            row["last_reminded"] = self._iso(row.get("last_reminded_ts"))
+        return _json({"pending": rows})
 
     def _verify_pending_evidence(self, entry: dict) -> Optional[str]:
         """Re-check a parked action's evidence against its sources.
@@ -437,28 +446,15 @@ class PluginRuntime:
         Returns None when the evidence still stands, or a message
         explaining why approval must not proceed (issue #20): the
         fact a decision rests on may have changed or vanished while
-        the action waited.
+        the action waited. Shares its check with the look's pending
+        lifecycle review (issue #56).
         """
-        for ref in entry.get("evidence", []):
-            source = ref.get("source")
-            source_id = ref.get("source_id")
-            adapter = self.adapters.get(source)
-            if adapter is None:
-                return f"no adapter for source {source!r}"
-            try:
-                current = adapter.fetch(source_id)
-            except Exception as exc:
-                return f"evidence {source}:{source_id} could not be " \
-                       f"re-checked: {exc}"
-            if current is None:
-                return f"evidence {source}:{source_id} is gone"
-            seen_hash = self.state.get_seen_hash(
-                f"{source}:{source_id}")
-            if seen_hash is not None \
-                    and current.content_hash() != seen_hash:
-                return f"evidence {source}:{source_id} changed since " \
-                       "the action was parked"
-        return None
+        check = check_pending_evidence(self.adapters, self.state, entry)
+        # A completed item blocks approval too: acting on work that was
+        # finished after the decision was parked is acting on stale facts.
+        if check.status == "ok":
+            return None
+        return check.detail
 
     def tool_resolve_pending(self, params: dict) -> str:
         """Record the user's decision on a parked action.
