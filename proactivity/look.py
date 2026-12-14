@@ -48,6 +48,7 @@ from typing import Callable, Optional
 from .adapters.base import Item, SourceAdapter
 from .adapters.tasks_local import parse_due_timestamp
 from .delivery import DeliveryRouter
+from . import dedupe
 from . import health as source_health
 from .gates import (ActionVerdict, Candidate, Judge, PermissionsGate,
                     VerificationGate, VerifiedCandidate,
@@ -167,6 +168,8 @@ class LookReport:
     # Source health lines carried by this look (issue #55):
     # [{"source": str, "type": "notice"|"recovery", "text": str}, ...].
     health_notices: list = field(default_factory=list)
+    # Cross-source duplicates merged by the backstop (issue #57).
+    merged: list = field(default_factory=list)
     # Sources whose one-time coverage note this look carried (#60).
     coverage_notes: list = field(default_factory=list)
     # Pending decisions re-surfaced or expired by this look (issue #56).
@@ -208,6 +211,7 @@ class LookReport:
             "dry_run": self.dry_run,
             "artifacts": self.artifacts,
             "health_notices": self.health_notices,
+            "merged": self.merged,
             "coverage_notes": self.coverage_notes,
             "reminded": self.reminded,
             "expired": self.expired,
@@ -526,6 +530,19 @@ class LookEngine:
                     upcoming_items: Optional[list[Item]] = None) -> dict:
         upcoming_list = [i.to_dict() for i in (upcoming_items or [])]
         changed_list = [i.to_dict() for i in items]
+        # Issue #57: hint likely cross-source duplicates and repeats of
+        # something delivered in the last 48h. Changed and upcoming
+        # lists may hold the same item, so hint each list on its own
+        # and the combined set for cross-list pairs.
+        now = time.time()
+        recent = dedupe.recent_delivered(
+            self.state.delivered_since(now - dedupe.DELIVERED_WINDOW_SECONDS),
+            now)
+        dedupe.duplicate_hints(changed_list + [
+            u for u in upcoming_list
+            if u["source"] + ":" + u["source_id"] not in
+            {c["source"] + ":" + c["source_id"] for c in changed_list}
+        ], delivered=recent)
         brief = {
             "window": window,
             "items": changed_list,
@@ -861,6 +878,23 @@ class LookEngine:
         passed_now = unblocked(outcome.passed)
         held_passed = unblocked(held_passed)
         report.blocked_topics = blocked_topics
+
+        # Issue #57: backstop for cross-source duplicates the judge did
+        # not merge. Evidence is unioned onto the kept candidate.
+        merged_all, merges = dedupe.merge_duplicates(
+            passed_now + held_passed,
+            lambda items: _deadline_of(items, tz=self._tz))
+        if merges:
+            kept_ids = {id(vc) for vc in merged_all}
+            passed_now = [vc for vc in passed_now if id(vc) in kept_ids]
+            held_passed = [vc for vc in held_passed if id(vc) in kept_ids]
+            report.merged = merges
+            if not dry:  # a dry run changes no state (issue #11)
+                for m in merges:
+                    self.state.log(
+                        "info", "candidates_merged",
+                        f"window={window}: kept {m['kept']!r}, merged "
+                        f"{m['dropped']!r} ({', '.join(m['sources'])})")
 
         # Issue #36: enforce volume dial in code (low level drops pure
         # info without action/deadline, ranks decisions and deadlines
@@ -1241,6 +1275,7 @@ class LookEngine:
             "blocked_topics": list(report.blocked_topics),
             "capped_by_level": report.capped_by_level,
             "health_notices": [h["text"] for h in report.health_notices],
+            "merged": list(report.merged),
             "coverage_notes": list(report.coverage_notes),
             "reminded_ids": list(report.reminded),
             "expired_ids": list(report.expired),
