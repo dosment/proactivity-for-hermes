@@ -1,0 +1,325 @@
+"""Slack source adapter over the Slack Web API, standard library only (#47).
+
+Designed around a Slack bot token (`xoxb-...`, reusing Hermes's existing
+`SLACK_BOT_TOKEN` by default). Sees channels the bot has been invited to
+(and optionally DMs with the bot) — not personal coworker DMs or
+uninvited channels.
+
+Config (under `adapters.slack` in config.json):
+  token_env:       env var holding the bot token (default "SLACK_BOT_TOKEN")
+  channels:        list of channel IDs to watch (e.g. ["C0123456789"])
+  include_threads: poll replies on active threads (default true)
+  include_bot_dms: discover bot DMs via conversations.list(types=im) (default false)
+  ignore_bots:     skip bot-authored messages (default true)
+  ignore_user_ids: optional list of user IDs to ignore
+  base_url:        API root (default "https://slack.com/api")
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Optional
+
+from .base import Item, SourceAdapter, SourceUnavailable
+
+_IGNORED_SUBTYPES = frozenset({
+    "channel_join",
+    "channel_leave",
+    "channel_topic",
+    "channel_purpose",
+    "channel_name",
+    "channel_archive",
+    "channel_unarchive",
+    "group_join",
+    "group_leave",
+    "bot_add",
+    "bot_remove",
+    "message_deleted",
+    "tombstone",
+})
+
+_NOT_FOUND_ERRORS = frozenset({
+    "message_not_found",
+    "thread_not_found",
+    "channel_not_found",
+})
+
+
+def _slack_ts_to_float(ts: Any) -> float:
+    try:
+        return float(str(ts).strip())
+    except (ValueError, TypeError):
+        return 0.0
+
+
+class SlackAdapter(SourceAdapter):
+    name = "slack"
+
+    def __init__(self, settings: dict):
+        self.token_env = str(settings.get("token_env", "SLACK_BOT_TOKEN"))
+        self.channels = [str(c).strip() for c in (settings.get("channels") or [])
+                         if str(c).strip()]
+        self.include_threads = bool(settings.get("include_threads", True))
+        self.include_bot_dms = bool(settings.get("include_bot_dms", False))
+        self.ignore_bots = bool(settings.get("ignore_bots", True))
+        self.ignore_user_ids = {
+            str(u).strip() for u in (settings.get("ignore_user_ids") or [])
+            if str(u).strip()
+        }
+        self.base_url = str(
+            settings.get("base_url", "https://slack.com/api")).rstrip("/")
+        # Test seam: callable(api_method, params_dict) -> parsed JSON dict.
+        self._request = settings.get("_request")
+        self._user_cache: dict[str, str] = {}
+        self._bot_user_id: Optional[str] = None
+        self._auth_checked = False
+
+    def estimated_calls_per_look(self) -> str:
+        n = max(1, len(self.channels))
+        return f"~{n} history + replies + 1 fetch/verified item"
+
+    def _api(self, method: str, params: Optional[dict[str, Any]] = None) -> dict:
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        if self._request is not None:
+            try:
+                data = self._request(method, params)
+            except SourceUnavailable:
+                raise
+            except Exception as exc:
+                raise SourceUnavailable(f"Slack {method} failed: {exc}") from exc
+        else:
+            token = os.environ.get(self.token_env)
+            if not token:
+                raise SourceUnavailable(
+                    f"environment variable {self.token_env} is not set")
+            query = urllib.parse.urlencode(params)
+            url = f"{self.base_url}/{method}"
+            if query:
+                url = f"{url}?{query}"
+            req = urllib.request.Request(url, method="GET")
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    retry = exc.headers.get("Retry-After", "?") \
+                        if exc.headers else "?"
+                    raise SourceUnavailable(
+                        f"Slack rate limited (429, Retry-After={retry})"
+                    ) from exc
+                raise SourceUnavailable(
+                    f"Slack HTTP {exc.code} on {method}") from exc
+            except Exception as exc:
+                raise SourceUnavailable(
+                    f"Slack {method} request failed: {exc}") from exc
+
+        if not isinstance(data, dict):
+            raise SourceUnavailable(f"Slack {method} returned non-object")
+        if not data.get("ok"):
+            err = str(data.get("error") or "unknown_error")
+            raise SourceUnavailable(f"Slack {method} error: {err}")
+        return data
+
+    def _ensure_bot_user_id(self) -> Optional[str]:
+        if self._auth_checked:
+            return self._bot_user_id
+        self._auth_checked = True
+        if not self.ignore_bots:
+            return None
+        try:
+            data = self._api("auth.test")
+            uid = data.get("user_id")
+            if uid:
+                self._bot_user_id = str(uid)
+        except SourceUnavailable:
+            # Non-fatal if auth.test isn't available; bot_id filtering still works.
+            pass
+        return self._bot_user_id
+
+    def _resolve_user_name(self, user_id: str) -> str:
+        if not user_id:
+            return ""
+        if user_id in self._user_cache:
+            return self._user_cache[user_id]
+        try:
+            data = self._api("users.info", {"user": user_id})
+            user_obj = data.get("user") or {}
+            profile = user_obj.get("profile") or {}
+            name = (
+                profile.get("display_name")
+                or profile.get("real_name")
+                or user_obj.get("real_name")
+                or user_obj.get("name")
+                or user_id
+            )
+            self._user_cache[user_id] = str(name)
+        except SourceUnavailable:
+            # Degrade cleanly when users:read scope is missing.
+            self._user_cache[user_id] = user_id
+        return self._user_cache[user_id]
+
+    def _should_skip(self, msg: dict) -> bool:
+        if not isinstance(msg, dict) or not msg.get("ts"):
+            return True
+        subtype = str(msg.get("subtype") or "").strip().lower()
+        if subtype in _IGNORED_SUBTYPES:
+            return True
+        if self.ignore_bots and (msg.get("bot_id") or subtype == "bot_message"):
+            return True
+        user_id = str(msg.get("user") or "")
+        if user_id and user_id in self.ignore_user_ids:
+            return True
+        bot_uid = self._ensure_bot_user_id()
+        if self.ignore_bots and bot_uid and user_id == bot_uid:
+            return True
+        if not str(msg.get("text") or "").strip():
+            return True
+        return False
+
+    def _to_item(self, channel_id: str, msg: dict,
+                 thread_ts: Optional[str] = None) -> Item:
+        ts_str = str(msg["ts"])
+        effective_thread = str(thread_ts) if thread_ts and str(thread_ts) != ts_str \
+            else None
+        source_id = (
+            f"{channel_id}:{effective_thread}:{ts_str}"
+            if effective_thread else f"{channel_id}:{ts_str}"
+        )
+        user_id = str(msg.get("user") or "")
+        user_name = self._resolve_user_name(user_id) if user_id else ""
+        # Use edit timestamp if message was edited so edits move past
+        # watermark and change content_hash cleanly.
+        edited = msg.get("edited")
+        edit_ts = _slack_ts_to_float(edited.get("ts")) \
+            if isinstance(edited, dict) and edited.get("ts") else 0.0
+        item_ts = max(_slack_ts_to_float(ts_str), edit_ts)
+        payload: dict[str, Any] = {
+            "channel": channel_id,
+            "ts": ts_str,
+            "user": user_id,
+            "user_name": user_name,
+            "text": str(msg.get("text") or ""),
+        }
+        if effective_thread:
+            payload["thread_ts"] = effective_thread
+        return Item(
+            source=self.name,
+            source_id=source_id,
+            timestamp=item_ts,
+            kind="message",
+            payload=payload,
+        )
+
+    def _target_channels(self) -> list[str]:
+        chans = list(self.channels)
+        if self.include_bot_dms:
+            data = self._api(
+                "conversations.list",
+                {"types": "im", "exclude_archived": "true", "limit": 100},
+            )
+            for ch in data.get("channels") or []:
+                cid = str(ch.get("id") or "").strip()
+                if cid and cid not in chans:
+                    chans.append(cid)
+        return chans
+
+    def poll(self, since: float) -> list[Item]:
+        items: list[Item] = []
+        seen_ids: set[str] = set()
+        for cid in self._target_channels():
+            data = self._api(
+                "conversations.history",
+                {
+                    "channel": cid,
+                    "oldest": f"{float(since):.6f}",
+                    "inclusive": "false",
+                    "limit": 100,
+                },
+            )
+            messages = data.get("messages") or []
+            for msg in messages:
+                if not self._should_skip(msg):
+                    item = self._to_item(cid, msg)
+                    if item.timestamp > since and item.source_id not in seen_ids:
+                        seen_ids.add(item.source_id)
+                        items.append(item)
+                # Walk thread replies when a parent message has replies.
+                if self.include_threads and int(msg.get("reply_count") or 0) > 0:
+                    parent_ts = str(msg["ts"])
+                    latest_reply = _slack_ts_to_float(msg.get("latest_reply"))
+                    if latest_reply and latest_reply <= since:
+                        continue
+                    rep_data = self._api(
+                        "conversations.replies",
+                        {
+                            "channel": cid,
+                            "ts": parent_ts,
+                            "oldest": f"{float(since):.6f}",
+                            "inclusive": "false",
+                            "limit": 100,
+                        },
+                    )
+                    for reply in rep_data.get("messages") or []:
+                        if str(reply.get("ts")) == parent_ts:
+                            continue
+                        if self._should_skip(reply):
+                            continue
+                        r_item = self._to_item(cid, reply, thread_ts=parent_ts)
+                        if r_item.timestamp > since \
+                                and r_item.source_id not in seen_ids:
+                            seen_ids.add(r_item.source_id)
+                            items.append(r_item)
+        return items
+
+    def fetch(self, source_id: str) -> Optional[Item]:
+        parts = source_id.split(":")
+        if len(parts) == 2:
+            cid, ts = parts
+            thread_ts = None
+        elif len(parts) == 3:
+            cid, thread_ts, ts = parts
+        else:
+            return None
+        try:
+            if thread_ts:
+                data = self._api(
+                    "conversations.replies",
+                    {
+                        "channel": cid,
+                        "ts": thread_ts,
+                        "latest": ts,
+                        "oldest": ts,
+                        "inclusive": "true",
+                        "limit": 20,
+                    },
+                )
+            else:
+                data = self._api(
+                    "conversations.history",
+                    {
+                        "channel": cid,
+                        "latest": ts,
+                        "oldest": ts,
+                        "inclusive": "true",
+                        "limit": 5,
+                    },
+                )
+        except SourceUnavailable as exc:
+            msg = str(exc).lower()
+            if any(err in msg for err in _NOT_FOUND_ERRORS):
+                return None
+            raise
+
+        for msg in data.get("messages") or []:
+            if str(msg.get("ts")) == ts:
+                subtype = str(msg.get("subtype") or "").lower()
+                if subtype in ("message_deleted", "tombstone"):
+                    return None
+                return self._to_item(cid, msg, thread_ts=thread_ts)
+        return None

@@ -135,6 +135,11 @@ CREATE TABLE IF NOT EXISTS urgent_seen (
     content_hash TEXT NOT NULL,
     seen_ts REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS source_fingerprints (
+    source TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    updated_ts REAL NOT NULL
+);
 """
 
 # Retention for the pruning pass (issue #25): diagnostics and history
@@ -732,3 +737,25 @@ class StateStore:
                 (item.dedupe_key, item.content_hash(), time.time()),
             )
             self._conn.commit()
+
+    # -- plugin-side urgent source fingerprints (issue #44) -----------------
+
+    def set_source_fingerprint(self, source: str, fingerprint: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO source_fingerprints"
+                " (source, fingerprint, updated_ts) VALUES (?, ?, ?)"
+                " ON CONFLICT(source) DO UPDATE SET"
+                " fingerprint = excluded.fingerprint,"
+                " updated_ts = excluded.updated_ts",
+                (source, str(fingerprint), time.time()),
+            )
+            self._conn.commit()
+
+    def list_source_fingerprints(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source, fingerprint FROM source_fingerprints"
+                " ORDER BY source"
+            ).fetchall()
+            return {r["source"]: r["fingerprint"] for r in rows}

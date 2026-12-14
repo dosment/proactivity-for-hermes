@@ -75,14 +75,112 @@ Add an entry under `adapters.<name>` in
 Field mapping rules (`proactivity/adapters/mcp_adapter.py`):
 - Dotted paths (`"state.name"`, `"start.dateTime"`) traverse nested dicts.
 - Lists of paths (`["start.dateTime", "start.date"]`) act as fallbacks.
+- `fields.status` + `done_values` (case-insensitive): configures nested
+  status extraction (exposed as `payload["status"]`) and filters closed
+  items out of `upcoming()` (`#45`).
+- Date-only `starts_at` / `due` values span the full local day in
+  `Config.timezone` (or system tz) so items due *today* match morning
+  looks (`#43`).
+- `max_items`: caps mapped items to the newest N and reports overflow
+  counts in `brief["truncated_sources"]` (`#46`).
 - `since_format`: `"iso"` (UTC ISO-8601) or `"epoch"` (float seconds).
-- If `get_tool` is omitted, `fetch()` falls back to scanning `list_tool`.
+- If `get_tool` is omitted, `fetch()` runs `list_tool` once per look
+  and verifies all evidence items against the cached snapshot (`#46`).
+- `urgent_monitor: true` (plus optional `monitor_tool` / `monitor_args`):
+  enables plugin-side fingerprinting into `state.db` (`source_fingerprints`)
+  via `ctx.spawn_task` / `proactivity_urgent_fingerprint` so
+  `proactivity-urgent-monitor.py` wakes on MCP changes (`#44`).
 - Any MCP error or `PermissionError` is wrapped as `SourceUnavailable`
   so one failing server never breaks the rest of a look.
 - **Note:** Hermes truncates `ctx.call_mcp` responses at ~64 KB, so keep
-  `list_args` bounded (`limit` / `maxResults`). Standalone
-  `proactivity-urgent-monitor.py` does not call MCP directly; MCP
-  sources are polled by scheduled looks.
+  `list_args` bounded (`limit` / `maxResults`).
+
+### MCP Presets (Linear, HubSpot, Slack)
+
+Allowlist the servers in `~/.hermes/config.yaml`:
+
+```yaml
+plugins:
+  entries:
+    proactivity:
+      mcp_allowlist:
+        - linear
+        - hubspot
+        - slack
+```
+
+Example `adapters` entries in `config.json`:
+
+```json
+{
+  "adapters": {
+    "linear": {
+      "type": "mcp",
+      "server": "linear",
+      "kind": "task",
+      "list_tool": "list_issues",
+      "list_args": {"assignee": "me", "limit": 30},
+      "since_arg": "updatedAfter",
+      "get_tool": "get_issue",
+      "get_id_arg": "id",
+      "upcoming_start_arg": "dueAfter",
+      "upcoming_end_arg": "dueBefore",
+      "items_path": "issues",
+      "max_items": 25,
+      "done_values": ["completed", "canceled", "cancelled", "done"],
+      "urgent_monitor": true,
+      "fields": {
+        "id": "id",
+        "timestamp": ["updatedAt", "createdAt"],
+        "starts_at": "dueDate",
+        "status": ["state.type", "state.name"],
+        "summary": "title",
+        "description": "description"
+      }
+    },
+    "hubspot_mcp": {
+      "type": "mcp",
+      "server": "hubspot",
+      "kind": "deal",
+      "list_tool": "search_deals",
+      "list_args": {"limit": 25},
+      "get_tool": "get_deal",
+      "get_id_arg": "dealId",
+      "items_path": "results",
+      "max_items": 25,
+      "done_values": ["closedwon", "closedlost", "completed"],
+      "fields": {
+        "id": "id",
+        "timestamp": "properties.hs_lastmodifieddate",
+        "starts_at": "properties.closedate",
+        "status": "properties.dealstage",
+        "summary": "properties.dealname"
+      }
+    },
+    "slack_mentions": {
+      "type": "mcp",
+      "server": "slack",
+      "kind": "message",
+      "list_tool": "search_messages",
+      "list_args": {"query": "to:me OR @me", "count": 20},
+      "items_path": "messages.matches",
+      "max_items": 20,
+      "urgent_monitor": true,
+      "fields": {
+        "id": "iid",
+        "timestamp": "ts",
+        "summary": "text",
+        "from": "username"
+      }
+    }
+  }
+}
+```
+
+> Prefer the built-in native adapters (`adapters.slack` with `SLACK_BOT_TOKEN`
+> and `adapters.hubspot` with `HUBSPOT_ACCESS_TOKEN`) when you want direct
+> zero-MCP polling, thread verification, and standalone urgent-monitor
+> fingerprinting; see `README.md` for their config blocks.
 
 ---
 

@@ -8,6 +8,7 @@ the run log and reported as an error string, never raised into the host.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import datetime, timezone
@@ -87,6 +88,65 @@ class PluginRuntime:
                 self.ctx, self.config, self.state)
             for line in self.cron_lines:
                 self.state.log("info", "cron_registration", line)
+            self._maybe_start_fingerprint_task()
+
+    def _maybe_start_fingerprint_task(self) -> None:
+        """Start a supervised gateway background task that refreshes
+        MCP/tool urgent fingerprints into state.db (#44) when running
+        inside an active asyncio loop."""
+        if not self.config.urgent.get("enabled"):
+            return
+        spawn = getattr(self.ctx, "spawn_task", None) \
+            if self.ctx is not None else None
+        if not callable(spawn):
+            return
+        has_monitored_connector = any(
+            callable(getattr(a, "fingerprint", None))
+            and getattr(a, "urgent_monitor", False)
+            for a in self.adapters.values()
+        )
+        if not has_monitored_connector:
+            return
+        interval = max(
+            60.0, float(self.config.urgent.get("interval_minutes", 15)) * 60.0)
+
+        async def _loop() -> None:
+            while True:
+                try:
+                    self.refresh_urgent_fingerprints()
+                except Exception as exc:
+                    self.state.log("warning", "urgent_fingerprint_failed",
+                                   str(exc))
+                await asyncio.sleep(interval)
+
+        try:
+            asyncio.get_running_loop()
+            spawn(_loop(), name="proactivity:urgent-fingerprints")
+        except RuntimeError:
+            # No running event loop (e.g., synchronous CLI startup).
+            pass
+
+    def refresh_urgent_fingerprints(self) -> dict[str, str]:
+        """Refresh plugin-side fingerprints for MCP/tool connectors into
+        state.db so proactivity-urgent-monitor.py can detect changes
+        without calling MCP directly (#44)."""
+        updated: dict[str, str] = {}
+        for name, adapter in self.adapters.items():
+            fp_fn = getattr(adapter, "fingerprint", None)
+            if not callable(fp_fn):
+                continue
+            if not getattr(adapter, "urgent_monitor", False):
+                continue
+            try:
+                fp = fp_fn()
+            except Exception as exc:
+                self.state.log("warning", "urgent_fingerprint_failed",
+                               f"{name}: {exc}")
+                continue
+            if fp is not None:
+                self.state.set_source_fingerprint(name, fp)
+                updated[name] = fp
+        return updated
 
     def close(self) -> None:
         """Release the state store. Bound to ctx.on_unload so a
@@ -111,17 +171,40 @@ class PluginRuntime:
         pending = self.state.list_pending()
         urgent_enabled = bool(self.config.urgent.get("enabled", False))
         urgent_passthrough: list[str] = []
-        if urgent_enabled:
-            raw_email = self.config.adapters.get("email")
-            if isinstance(raw_email, dict) and raw_email.get("host") \
-                    and str(raw_email.get("type", "")).lower() not in ("mcp", "tool"):
-                urgent_passthrough.append(str(raw_email.get(
-                    "password_env", "PROACTIVITY_IMAP_PASSWORD")))
-            raw_cal = self.config.adapters.get("calendar")
-            if isinstance(raw_cal, dict) and raw_cal.get("url") \
-                    and str(raw_cal.get("type", "")).lower() not in ("mcp", "tool"):
-                urgent_passthrough.append(str(raw_cal.get(
-                    "password_env", "PROACTIVITY_CALDAV_PASSWORD")))
+        urgent_coverage: dict[str, str] = {}
+        source_costs: dict[str, str] = {}
+        for name, adapter in self.adapters.items():
+            est = getattr(adapter, "estimated_calls_per_look", None)
+            source_costs[name] = est() if callable(est) else "1 poll"
+            if name == "tasks":
+                urgent_coverage[name] = "direct" if urgent_enabled else "off"
+            elif callable(getattr(adapter, "fingerprint", None)):
+                if urgent_enabled and getattr(adapter, "urgent_monitor", False):
+                    urgent_coverage[name] = "gateway_fingerprint"
+                else:
+                    urgent_coverage[name] = "scheduled_only"
+            elif name in ("email", "calendar", "slack", "hubspot"):
+                raw_cfg = self.config.adapters.get(name) or {}
+                env_key = None
+                if name == "email" and raw_cfg.get("host"):
+                    env_key = str(raw_cfg.get(
+                        "password_env", "PROACTIVITY_IMAP_PASSWORD"))
+                elif name == "calendar" and raw_cfg.get("url"):
+                    env_key = str(raw_cfg.get(
+                        "password_env", "PROACTIVITY_CALDAV_PASSWORD"))
+                elif name == "slack" and raw_cfg.get("channels"):
+                    env_key = str(raw_cfg.get("token_env", "SLACK_BOT_TOKEN"))
+                elif name == "hubspot":
+                    env_key = str(raw_cfg.get(
+                        "token_env", "HUBSPOT_ACCESS_TOKEN"))
+                if urgent_enabled and env_key:
+                    urgent_passthrough.append(env_key)
+                    urgent_coverage[name] = f"direct (env_passthrough: {env_key})"
+                else:
+                    urgent_coverage[name] = "scheduled_only"
+            else:
+                urgent_coverage[name] = "scheduled_only"
+
         payload = {
             "data_dir": str(self.config.data_dir),
             "delivery_route": self.config.delivery_route,
@@ -133,9 +216,11 @@ class PluginRuntime:
             "goals": self.preferences.goals,
             "permits": sorted(self.preferences.permits),
             "adapters": list(self.adapters.keys()),
+            "source_costs": source_costs,
             "pending_actions": len(pending),
             "held_candidates": len(self.state.list_held()),
             "urgent_enabled": urgent_enabled,
+            "urgent_coverage": urgent_coverage,
             "cron": self.cron_lines,
         }
         if urgent_passthrough:
@@ -199,6 +284,16 @@ class PluginRuntime:
         return _json({
             "due": len(due),
             "sessions": [e["session_id"] for e in due],
+        })
+
+    def tool_urgent_fingerprint(self, params: dict) -> str:
+        """Refresh plugin-side fingerprints for MCP/tool connectors into
+        state.db so the urgent monitor script can detect changes (#44)."""
+        updated = self.refresh_urgent_fingerprints()
+        return _json({
+            "ok": True,
+            "updated": updated,
+            "stored": self.state.list_source_fingerprints(),
         })
 
     def tool_upsert_task(self, params: dict) -> str:
