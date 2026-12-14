@@ -17,6 +17,7 @@ Config (under `adapters.slack` in config.json):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -82,6 +83,10 @@ class SlackAdapter(SourceAdapter):
         # In-memory active-thread fallback when instantiated without StateStore.
         self._mem_threads: dict[str, dict[str, float]] = {}
         self.last_overflow: int = 0
+        # Hermes Tier-1 strips SLACK_BOT_TOKEN from child subprocesses even
+        # with env_passthrough, so SlackAdapter supports in-process gateway
+        # fingerprinting into state.db (#47, #50 live pass).
+        self.urgent_monitor = bool(settings.get("urgent_monitor", bool(self.channels)))
         # Test seam: callable(api_method, params_dict) -> parsed JSON dict.
         self._request = settings.get("_request")
         self._user_cache: dict[str, str] = {}
@@ -405,3 +410,23 @@ class SlackAdapter(SourceAdapter):
                     return None
                 return self._to_item(cid, msg, thread_ts=thread_ts)
         return None
+
+    def fingerprint(self) -> Optional[str]:
+        """Cheap in-process channel-head fingerprint for the urgent lane.
+
+        Runs inside the gateway daemon thread so `SLACK_BOT_TOKEN` works
+        without needing child-subprocess env passthrough (Hermes Tier-1
+        strips `SLACK_BOT_TOKEN` from subprocesses even when listed in
+        `terminal.env_passthrough`; verified in the v2 live pass, #50).
+        """
+        tokens: list[str] = []
+        for cid in self._target_channels():
+            data = self._api(
+                "conversations.history", {"channel": cid, "limit": 1})
+            msgs = data.get("messages") or []
+            if msgs and msgs[0].get("ts"):
+                tokens.append(f"{cid}:{msgs[0]['ts']}")
+        if not tokens:
+            return ""
+        tokens.sort()
+        return hashlib.sha256("\n".join(tokens).encode()).hexdigest()[:16]

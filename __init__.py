@@ -169,13 +169,15 @@ def register(ctx):
         _tool(
             "proactivity_upsert_task",
             "Create or update a task in the plugin's local tasks "
-            "store, the always-on source the looks poll.",
+            "store, the always-on source the looks poll. Pass title "
+            "when creating; when updating an existing id, omitted "
+            "fields (title, status, due, notes) are preserved.",
             {"title": {"type": "string"},
              "id": {"type": "string"},
              "status": {"type": "string"},
              "due": {"type": "string"},
              "notes": {"type": "string"}},
-            ["title"], wrap(runtime.tool_upsert_task)),
+            [], wrap(runtime.tool_upsert_task)),
     ]
     for tool in tools:
         ctx.register_tool(**tool)

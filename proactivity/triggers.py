@@ -440,11 +440,12 @@ def resolve_scripts_dir(ctx=None, config: Optional[Config] = None) -> Optional[P
     """Locate the profile's `<HERMES_HOME>/scripts` directory where
     Hermes requires cron monitor scripts to live (issue #30).
 
-    Resolves from ctx.state.data_dir (profile-scoped under
-    <HERMES_HOME>/plugin-data/<ns>), HERMES_HOME, or a config.data_dir
-    living under plugin-data. Returns None for standalone arbitrary data
-    dirs (such as unit tests using a temp directory) so they never touch
-    the user's ~/.hermes/scripts/.
+    Resolves from `ctx.state.data_dir` (profile-scoped under
+    `<HERMES_HOME>/plugin-data/<ns>`) or a `config.data_dir` under
+    `plugin-data`. Returns None for standalone data dirs outside
+    `plugin-data` (such as unit tests using a temp directory, even when
+    `TMPDIR` itself lives inside `$HERMES_HOME`), so tests never touch a
+    live `$HERMES_HOME/scripts/`.
     """
     if ctx is not None:
         state = getattr(ctx, "state", None)
@@ -453,11 +454,13 @@ def resolve_scripts_dir(ctx=None, config: Optional[Config] = None) -> Optional[P
             p = Path(data_dir).expanduser()
             if p.parent.name == "plugin-data":
                 return p.parent.parent / "scripts"
+    if config is not None:
+        if config.data_dir.parent.name == "plugin-data":
+            return config.data_dir.parent.parent / "scripts"
+        return None
     hermes_home = os.environ.get("HERMES_HOME")
     if hermes_home:
         return Path(hermes_home).expanduser() / "scripts"
-    if config is not None and config.data_dir.parent.name == "plugin-data":
-        return config.data_dir.parent.parent / "scripts"
     return None
 
 
@@ -568,9 +571,10 @@ def desired_jobs(config: Config,
         deliver = config.delivery_channel
     elif config.delivery_route == "both" and config.delivery_channel:
         deliver = f"origin,{config.delivery_channel}"
+    tz = str(config.timezone or "").strip() or None
     jobs = []
     for window, hhmm in config.look_times.items():
-        jobs.append({
+        job = {
             "name": f"proactivity-look-{window}",
             "schedule": cron_expression(hhmm),
             "prompt": LOOK_PROMPT.format(window=window),
@@ -579,7 +583,10 @@ def desired_jobs(config: Config,
             "skills": [SKILL_NAME],
             "attach_to_session": True,
             "wrap_response": "off",
-        })
+        }
+        if tz:
+            job["timezone"] = tz
+        jobs.append(job)
     lookback_job = {
         "name": "proactivity-lookback-sweep",
         # Every 15 minutes; when a monitor script is installed in
@@ -594,6 +601,8 @@ def desired_jobs(config: Config,
         "attach_to_session": True,
         "wrap_response": "off",
     }
+    if tz:
+        lookback_job["timezone"] = tz
     if monitor_script:
         lookback_job["monitor"] = monitor_script
     jobs.append(lookback_job)
@@ -609,6 +618,8 @@ def desired_jobs(config: Config,
             "attach_to_session": True,
             "wrap_response": "off",
         }
+        if tz:
+            urgent_job["timezone"] = tz
         if urgent_monitor_script:
             urgent_job["monitor"] = urgent_monitor_script
         jobs.append(urgent_job)
@@ -654,7 +665,7 @@ class DispatchCronBackend(CronBackend):
     # Fields a Hermes version might not accept on create/update; a
     # rejection mentioning arguments drops them and retries once.
     OPTIONAL_FIELDS = ("skills", "attach_to_session", "wrap_response",
-                       "monitor")
+                       "monitor", "timezone")
 
     def __init__(self, ctx):
         self.ctx = ctx
@@ -730,6 +741,11 @@ class DispatchCronBackend(CronBackend):
         for key in DispatchCronBackend.OPTIONAL_FIELDS:
             if key in job:
                 args[key] = job[key]
+        if action == "update" and "timezone" not in args and existing \
+                and str(existing.get("timezone") or "").strip():
+            # Clearing config.timezone unpins the job so it inherits the
+            # profile cron timezone again.
+            args["timezone"] = ""
         if existing:
             for key in ("job_id", "id"):
                 if existing.get(key):
@@ -769,7 +785,11 @@ class DispatchCronBackend(CronBackend):
             or existing.get("monitor")
             or None
         )
-        return current_monitor != (job.get("monitor") or None)
+        if current_monitor != (job.get("monitor") or None):
+            return True
+        current_tz = str(existing.get("timezone") or "").strip() or None
+        wanted_tz = str(job.get("timezone") or "").strip() or None
+        return current_tz != wanted_tz
 
     def register(self, jobs: list[dict]) -> list[str]:
         # If the list cannot be read, creating blind would duplicate

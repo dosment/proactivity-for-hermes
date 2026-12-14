@@ -73,9 +73,11 @@ Hermes runs this plugin in-process; it is not compatible with
 `plugins.isolation: host`.
 
 Data directory: the profile-scoped directory Hermes exposes to
-plugins (`<HERMES_HOME>/plugin-data/proactivity`) by default, or
-`$PROACTIVITY_DATA_DIR` when set. It holds `config.json`,
-`PROACTIVITY.md`, `state.db`, and `tasks.json`.
+plugins (run `/proactivity status` to see the exact `data_dir` path
+Hermes assigns — e.g. `<HERMES_HOME>/plugin-data/agent-plugin-proactivity-<hash>`),
+or `$PROACTIVITY_DATA_DIR` when set. It holds `config.json`,
+`PROACTIVITY.md`, `state.db`, `tasks.json`, and `artifacts/` (prepared
+markdown briefs and drafts materialized during looks).
 
 The plugin also writes lightweight monitor scripts into
 `<HERMES_HOME>/scripts/` (`proactivity-lookback-monitor.py`, plus
@@ -191,17 +193,24 @@ directory to override defaults:
   `closed_deal_stages` (`["closedwon", "closedlost"]`).
 - **Urgent lane (`urgent.enabled: true`):** `proactivity-urgent-monitor.py`
   fingerprints `tasks.json`, IMAP (`STATUS UIDVALIDITY UIDNEXT`),
-  CalDAV (`PROPFIND getctag/getetag`), Slack (`conversations.history`
-  `limit=1`), HubSpot (`limit=1` descending `hs_lastmodifieddate`), and
-  gateway-refreshed MCP/tool `source_fingerprints` in `state.db`. Add
-  any remote adapter's `password_env`/`token_env` to
-  `terminal.env_passthrough` in `~/.hermes/config.yaml` (run
+  CalDAV (`PROPFIND getctag/getetag`), HubSpot (`limit=1` descending
+  `hs_lastmodifieddate`), and gateway-refreshed `source_fingerprints` in
+  `state.db` (covering Slack and MCP/tool connectors). Because Hermes
+  always strips Tier-1 secrets like `SLACK_BOT_TOKEN` (and `EMAIL_PASSWORD`)
+  from child subprocesses even if listed in `terminal.env_passthrough`,
+  `SlackAdapter` automatically refreshes its channel-head fingerprint
+  in-process on the gateway daemon thread — no `env_passthrough` entry is
+  needed for `SLACK_BOT_TOKEN`. For non-Tier-1 remote secrets
+  (`PROACTIVITY_CALDAV_PASSWORD`, `PROACTIVITY_IMAP_PASSWORD`,
+  `HUBSPOT_ACCESS_TOKEN`), add them to `terminal.env_passthrough` in
+  `~/.hermes/config.yaml` on multi-profile setups (run
   `/proactivity status` to see exact variable names, per-source urgent
   coverage, and estimated calls per look).
 - **Timezone (`timezone`):** Optional IANA zone name (e.g.
   `"America/Chicago"`). Defaults to the host's local timezone for
   interpreting date-only due dates (`YYYY-MM-DD`), all-day `VALUE=DATE`
-  calendar events, and floating times in look-ahead windows.
+  calendar events, and floating times in look-ahead windows, and pins
+  the plugin's Hermes cron jobs to that timezone when set.
 
   Example `config.json` snippets for Google Calendar and Gmail via MCP:
 
@@ -273,7 +282,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-180 tests, all passing. The suite covers dedupe and watermark
+194 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume, all three adapters (with
 fakes for IMAP and CalDAV), delivery routing and retry, a
 registration smoke test against a fake Hermes context, and a

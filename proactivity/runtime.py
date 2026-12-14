@@ -22,7 +22,7 @@ from .gates import normalize_category
 from .look import LookEngine
 from .preferences import PreferencesFile
 from .state import StateStore
-from .triggers import register_triggers
+from .triggers import ManifestCronBackend, register_triggers
 
 
 def _json(payload) -> str:
@@ -71,9 +71,11 @@ class PluginRuntime:
             urgent_overrides_quiet_hours=bool(
                 self.config.urgent.get("override_quiet_hours", False)),
             tz=self.config.timezone or None,
+            artifacts_dir=self.config.data_dir / "artifacts",
         )
         self.cron_backend = None
         self.cron_lines: list[str] = []
+        self._cron_needs_retry = False
         self._fp_stop = threading.Event()
         self._fp_thread: Optional[threading.Thread] = None
 
@@ -90,6 +92,8 @@ class PluginRuntime:
         if self.ctx is not None:
             self.cron_backend, self.cron_lines = register_triggers(
                 self.ctx, self.config, self.state)
+            self._cron_needs_retry = isinstance(
+                self.cron_backend, ManifestCronBackend)
             for line in self.cron_lines:
                 self.state.log("info", "cron_registration", line)
         self._maybe_start_fingerprint_thread()
@@ -197,6 +201,31 @@ class PluginRuntime:
             source_costs[name] = est() if callable(est) else "1 poll"
             if name == "tasks":
                 urgent_coverage[name] = "direct" if urgent_enabled else "off"
+            elif name == "slack":
+                # Hermes Tier-1 strips SLACK_BOT_TOKEN from child
+                # subprocesses even when listed in terminal.env_passthrough,
+                # so Slack urgent coverage uses the in-process gateway
+                # fingerprint thread (unless a non-Tier-1 token_env is used).
+                raw_cfg = self.config.adapters.get("slack") or {}
+                env_key = str(raw_cfg.get("token_env", "SLACK_BOT_TOKEN"))
+                if urgent_enabled and raw_cfg.get("channels"):
+                    if env_key.upper() == "SLACK_BOT_TOKEN":
+                        meta = fp_meta.get(name)
+                        if meta and meta.get("updated_ts"):
+                            ts_iso = datetime.fromtimestamp(
+                                meta["updated_ts"], tz=timezone.utc
+                            ).strftime("%Y-%m-%d %H:%M UTC")
+                            urgent_coverage[name] = (
+                                f"gateway_fingerprint (last_refreshed: {ts_iso})")
+                        else:
+                            urgent_coverage[name] = (
+                                "gateway_fingerprint_pending (not yet refreshed)")
+                    else:
+                        urgent_passthrough.append(env_key)
+                        urgent_coverage[name] = (
+                            f"direct (env_passthrough: {env_key})")
+                else:
+                    urgent_coverage[name] = "scheduled_only"
             elif callable(getattr(adapter, "fingerprint", None)):
                 if urgent_enabled and getattr(adapter, "urgent_monitor", False):
                     meta = fp_meta.get(name)
@@ -211,7 +240,7 @@ class PluginRuntime:
                             "gateway_fingerprint_pending (not yet refreshed)")
                 else:
                     urgent_coverage[name] = "scheduled_only"
-            elif name in ("email", "calendar", "slack", "hubspot"):
+            elif name in ("email", "calendar", "hubspot"):
                 raw_cfg = self.config.adapters.get(name) or {}
                 env_key = None
                 if name == "email" and raw_cfg.get("host"):
@@ -220,8 +249,6 @@ class PluginRuntime:
                 elif name == "calendar" and raw_cfg.get("url"):
                     env_key = str(raw_cfg.get(
                         "password_env", "PROACTIVITY_CALDAV_PASSWORD"))
-                elif name == "slack" and raw_cfg.get("channels"):
-                    env_key = str(raw_cfg.get("token_env", "SLACK_BOT_TOKEN"))
                 elif name == "hubspot":
                     env_key = str(raw_cfg.get(
                         "token_env", "HUBSPOT_ACCESS_TOKEN"))
@@ -326,23 +353,40 @@ class PluginRuntime:
 
     def tool_upsert_task(self, params: dict) -> str:
         """Create or update a task in the local tasks store (issue
-        #16: the always-on adapter previously had no way in)."""
+        #16). Updating an existing id merges only the supplied fields so
+        changing status does not require resending title or wipe
+        existing due/notes."""
         adapter = self.adapters.get("tasks")
         if adapter is None:
             return _json({"error": "the tasks adapter is not enabled"})
-        title = str(params.get("title", "")).strip()
-        if not title:
-            return _json({"error": "a task title is required"})
         task_id = str(params.get("id") or "").strip()
-        if not task_id:
-            slug = "-".join(title.lower().split())[:40].strip("-")
-            task_id = f"{slug or 'task'}-{int(time.time())}"
-        task = {"id": task_id, "title": title,
-                "status": str(params.get("status", "open"))}
-        if params.get("due"):
-            task["due"] = params["due"]
-        if params.get("notes"):
-            task["notes"] = params["notes"]
+        existing = adapter.get_task(task_id) if task_id else None
+        if existing is None:
+            title = str(params.get("title", "")).strip()
+            if not title:
+                return _json({"error": "a task title is required"})
+            if not task_id:
+                slug = "-".join(title.lower().split())[:40].strip("-")
+                task_id = f"{slug or 'task'}-{int(time.time())}"
+            task = {"id": task_id, "title": title,
+                    "status": str(params.get("status") or "open")}
+            if params.get("due"):
+                task["due"] = params["due"]
+            if params.get("notes"):
+                task["notes"] = params["notes"]
+        else:
+            task = {"id": task_id}
+            if "title" in params:
+                title = str(params.get("title") or "").strip()
+                if not title:
+                    return _json({"error": "a task title cannot be empty"})
+                task["title"] = title
+            if "status" in params and params["status"] is not None:
+                task["status"] = str(params["status"])
+            if "due" in params:
+                task["due"] = params["due"] or None
+            if "notes" in params:
+                task["notes"] = params["notes"] or None
         saved = adapter.upsert_task(task)
         return _json({"ok": True, "task": saved})
 
@@ -810,6 +854,28 @@ class PluginRuntime:
     def hook_session_start(self, **kwargs) -> None:
         self.state.log("info", "session_start",
                        str(kwargs.get("session_id", "")))
+        if self._cron_needs_retry and self.ctx is not None:
+            # If register(ctx) ran before Hermes built-in tools were
+            # registered and fell back to cron-jobs.json, retry once now
+            # that a live session is starting.
+            self._cron_needs_retry = False
+            manifest_path = (
+                self.cron_backend.path
+                if isinstance(self.cron_backend, ManifestCronBackend)
+                else None
+            )
+            backend, lines = register_triggers(
+                self.ctx, self.config, self.state)
+            if not isinstance(backend, ManifestCronBackend):
+                self.cron_backend = backend
+                self.cron_lines = lines
+                for line in lines:
+                    self.state.log("info", "cron_registration_retry", line)
+                if manifest_path is not None:
+                    try:
+                        manifest_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def hook_session_end(self, **kwargs) -> None:
         """Queue the finished session for its quiet look-back.
