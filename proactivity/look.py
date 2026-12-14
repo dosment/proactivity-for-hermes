@@ -48,6 +48,7 @@ from typing import Callable, Optional
 from .adapters.base import Item, SourceAdapter
 from .adapters.tasks_local import parse_due_timestamp
 from .delivery import DeliveryRouter
+from . import health as source_health
 from .gates import (ActionVerdict, Candidate, Judge, PermissionsGate,
                     VerificationGate, VerifiedCandidate, normalize_category)
 from .preferences import Preferences
@@ -126,6 +127,9 @@ class LookReport:
     # Materialized prepared-work artifact files (issue #50 Finding 4):
     # [{"summary": str, "path": str}, ...].
     artifacts: list = field(default_factory=list)
+    # Source health lines carried by this look (issue #55):
+    # [{"source": str, "type": "notice"|"recovery", "text": str}, ...].
+    health_notices: list = field(default_factory=list)
     report_id: str = ""
     text: str = ""                                  # composed message
     # What a cron session must return verbatim as its final response:
@@ -161,6 +165,7 @@ class LookReport:
             "delivery_failed": self.delivery_failed,
             "dry_run": self.dry_run,
             "artifacts": self.artifacts,
+            "health_notices": self.health_notices,
             "text": self.text,
             "final_response": self.final_response,
         }
@@ -212,12 +217,16 @@ class LookEngine:
 
     # -- polling ------------------------------------------------------------
 
-    def _poll_new(self, urgent: bool = False
+    def _poll_new(self, urgent: bool = False,
+                  health: Optional[dict] = None
                   ) -> tuple[list[Item], dict[str, float], list[str]]:
         """Returns (new_items, new_watermarks, ok_adapters).
 
         Any adapter exception is contained per adapter (issue #9): one
-        broken source never takes down the whole look.
+        broken source never takes down the whole look. When `health` is
+        given, each adapter that really polled is recorded in it: None
+        for success, (error_class, code) for failure (issue #55). The
+        first-sight baseline is not a poll and records nothing.
         """
         items: list[Item] = []
         watermarks: dict[str, float] = {}
@@ -235,8 +244,12 @@ class LookEngine:
             except Exception as exc:
                 self.state.log("error", "adapter_poll_failed",
                                f"{name}: {exc}")
+                if health is not None:
+                    health[name] = source_health.classify_error(exc)
                 continue
             ok.append(name)
+            if health is not None:
+                health.setdefault(name, None)
             if polled:
                 # Clamp to now: a future-skewed item must not push the
                 # watermark past items created later (issue #25).
@@ -256,7 +269,8 @@ class LookEngine:
                 items.append(item)
         return items, watermarks, ok
 
-    def _poll_upcoming(self, window: str) -> list[tuple[Item, float]]:
+    def _poll_upcoming(self, window: str, health: Optional[dict] = None
+                       ) -> list[tuple[Item, float]]:
         """Poll adapters for upcoming events/tasks inside the window's
         configured look-ahead horizon (issue #34)."""
         hours = self._lookahead_hours_for(window)
@@ -272,6 +286,8 @@ class LookEngine:
             except Exception as exc:
                 self.state.log("error", "adapter_upcoming_failed",
                                f"{name}: {exc}")
+                if health is not None:
+                    health[name] = source_health.classify_error(exc)
                 continue
             for item in upcoming or []:
                 if self.state.is_handled(item.dedupe_key):
@@ -285,6 +301,67 @@ class LookEngine:
                 seen_pairs.add(pair)
                 results.append((item, occ_start))
         return results
+
+    def _record_health(self, health: dict) -> None:
+        """Persist one scheduled look's per-source poll outcome (issue
+        #55). Only scheduled looks call this: the urgent lane and the
+        fingerprint thread run far more often, and counting their
+        failures would trip the notice threshold in under an hour. A
+        dry run changes no state (issue #11)."""
+        if self.router.dry_run:
+            return
+        for name, err in health.items():
+            if err is None:
+                self.state.record_source_ok(name)
+            else:
+                error_class, code = err
+                self.state.record_source_failure(name, error_class, code)
+
+    def _held_counts_by_source(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for row in self.state.list_held():
+            sources = {d.get("source") for d in row["payload"].get("items", [])
+                       if isinstance(d, dict)}
+            for src in sources:
+                if src:
+                    counts[src] = counts.get(src, 0) + 1
+        return counts
+
+    def _health_lines(self) -> list[dict]:
+        """Health notices and recovery notes due on this look."""
+        now = time.time()
+        out: list[dict] = []
+        held_counts: Optional[dict[str, int]] = None
+        rows = self.state.list_source_health()
+        for name in self.adapters:
+            row = rows.get(name)
+            if source_health.notice_due(row, now):
+                if held_counts is None:
+                    held_counts = self._held_counts_by_source()
+                out.append({
+                    "source": name, "type": "notice",
+                    "text": source_health.notice_line(
+                        name, row, held_counts.get(name, 0),
+                        tz=self._display_tz()),
+                })
+            elif source_health.recovery_due(row):
+                out.append({
+                    "source": name, "type": "recovery",
+                    "text": source_health.recovery_line(
+                        name, row, tz=self._display_tz()),
+                })
+        return out
+
+    def _display_tz(self):
+        if not self._tz:
+            return None
+        if isinstance(self._tz, str):
+            try:
+                from zoneinfo import ZoneInfo
+                return ZoneInfo(self._tz)
+            except Exception:
+                return None
+        return self._tz
 
     # -- brief ----------------------------------------------------------------
 
@@ -344,8 +421,10 @@ class LookEngine:
             watermarks = {}
             upcoming_pairs = []
         else:
-            items, watermarks, _ok = self._poll_new()
-            upcoming_pairs = self._poll_upcoming(window)
+            health: dict = {}
+            items, watermarks, _ok = self._poll_new(health=health)
+            upcoming_pairs = self._poll_upcoming(window, health=health)
+            self._record_health(health)
         upcoming_items = [it for it, _occ in upcoming_pairs]
         brief = self.build_brief(window, items, upcoming_items=upcoming_items)
         brief_id = uuid.uuid4().hex
@@ -431,18 +510,31 @@ class LookEngine:
 
     def _apply_held_plan(self, plan: list) -> None:
         expired_rows: list[dict] = []
+        now = time.time()
+        health_rows = self.state.list_source_health()
         for row, outcome in plan:
             if outcome == "delete":
                 self.state.delete_held(row["id"])
             elif outcome == "held":
-                attempts = int(row["attempts"]) + 1
-                if attempts >= self.held_max_attempts:
+                # Issue #55: while a source is known to be down, its held
+                # candidates do not burn attempts (an outage should not
+                # silently expire them), but a hard age cap still applies.
+                sources = {d.get("source")
+                           for d in row["payload"].get("items", [])
+                           if isinstance(d, dict)}
+                source_down = any(
+                    source_health.is_failing(health_rows.get(src))
+                    for src in sources if src)
+                too_old = now - float(row["created_ts"]) \
+                    >= source_health.HELD_MAX_AGE_SECONDS
+                attempts = int(row["attempts"]) + (0 if source_down else 1)
+                if too_old or attempts >= self.held_max_attempts:
                     self.state.delete_held(row["id"])
                     expired_rows.append(row)
                     self.state.log(
                         "info", "held_candidate_expired",
                         f"held #{row['id']} expired after {attempts} "
-                        "attempts")
+                        "attempts" + (" (age cap)" if too_old else ""))
                 else:
                     self.state.set_held_attempts(row["id"], attempts)
         if not expired_rows:
@@ -790,6 +882,16 @@ class LookEngine:
                     lines.append(line)
                     report_entries.append({"type": "static", "text": line})
 
+        # Issue #55: source health lines ride on scheduled looks only.
+        # They are operational, so the volume dial's info filter and cap
+        # never drop them; quiet hours and pause already returned above.
+        health_lines: list[dict] = []
+        if window not in ("urgent", "lookback"):
+            health_lines = self._health_lines()
+            for h in health_lines:
+                lines.append(h["text"])
+                report_entries.append({"type": "static", "text": h["text"]})
+
         delivered_ok = True
         if lines:
             header = f"Proactivity {window} look:"
@@ -815,6 +917,7 @@ class LookEngine:
             return report
 
         report.delivered = delivered_summaries
+        report.health_notices = health_lines
         report.artifacts = [
             {
                 "summary": verdicts[idx].candidate.summary,
@@ -836,6 +939,11 @@ class LookEngine:
 
         route = "cron_final_response" \
             if delivery_mode == "final_response" else self.router.route
+        for h in health_lines:
+            if h["type"] == "notice":
+                self.state.mark_health_notified(h["source"])
+            else:
+                self.state.clear_health_outage(h["source"])
         for verdict in verdicts:
             self.state.record_delivered(
                 verdict.candidate.kind, verdict.candidate.summary,
@@ -909,6 +1017,7 @@ class LookEngine:
             "held": report.held,
             "blocked_topics": list(report.blocked_topics),
             "capped_by_level": report.capped_by_level,
+            "health_notices": [h["text"] for h in report.health_notices],
         })
         self.state.log(
             "info", "look_completed",
@@ -989,8 +1098,10 @@ class LookEngine:
             watermarks = {}
             upcoming_pairs = []
         else:
-            items, watermarks, _ok = self._poll_new()
-            upcoming_pairs = self._poll_upcoming(window)
+            health: dict = {}
+            items, watermarks, _ok = self._poll_new(health=health)
+            upcoming_pairs = self._poll_upcoming(window, health=health)
+            self._record_health(health)
         upcoming_items = [it for it, _occ in upcoming_pairs]
         brief = self.build_brief(window, items, upcoming_items=upcoming_items)
         lookback_ids = [e["session_id"] for e in brief.get("lookbacks", [])]

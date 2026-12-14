@@ -274,6 +274,7 @@ class PluginRuntime:
             "source_costs": source_costs,
             "pending_actions": len(pending),
             "held_candidates": len(self.state.list_held()),
+            "source_health": self._source_health_status(),
             "urgent_enabled": urgent_enabled,
             "urgent_coverage": urgent_coverage,
             "cron": self.cron_lines,
@@ -285,6 +286,42 @@ class PluginRuntime:
                 f"can watch remote sources: {', '.join(urgent_passthrough)}"
             )
         return _json(payload)
+
+    @staticmethod
+    def _iso(ts) -> Optional[str]:
+        if ts is None:
+            return None
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime(
+            "%Y-%m-%d %H:%M UTC")
+
+    def _source_health_status(self) -> dict:
+        """Per-source health for status (issue #55): ok / failing /
+        unknown (no scheduled look has polled it yet), last success,
+        failing since, error class, and held items waiting on it."""
+        rows = self.state.list_source_health()
+        held = self.engine._held_counts_by_source()
+        out: dict[str, dict] = {}
+        for name in self.adapters:
+            row = rows.get(name)
+            if row is None:
+                entry = {"state": "unknown"}
+            elif int(row.get("consecutive_failures") or 0) > 0:
+                entry = {
+                    "state": "failing",
+                    "failing_since": self._iso(row.get("first_fail_ts")),
+                    "consecutive_failed_looks":
+                        int(row["consecutive_failures"]),
+                    "error": row.get("last_error_class") or "other",
+                    "error_code": row.get("last_error_code") or "",
+                    "notified": self._iso(row.get("last_notified_ts")),
+                }
+            else:
+                entry = {"state": "ok"}
+            if row is not None:
+                entry["last_ok"] = self._iso(row.get("last_ok_ts"))
+            entry["held_items"] = held.get(name, 0)
+            out[name] = entry
+        return out
 
     def tool_collect_brief(self, params: dict) -> str:
         window = params.get("window", "morning")
