@@ -300,6 +300,13 @@ class LookEngine:
             "approved_pending_execution": self.state.list_pending(
                 status="approved"),
         }
+        truncated = {
+            name: int(getattr(adapter, "last_overflow", 0))
+            for name, adapter in self.adapters.items()
+            if int(getattr(adapter, "last_overflow", 0)) > 0
+        }
+        if truncated:
+            brief["truncated_sources"] = truncated
         if window == "lookback":
             brief["lookbacks"] = self.state.due_lookbacks(
                 time.time(), self.idle_delay_seconds)

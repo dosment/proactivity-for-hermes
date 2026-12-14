@@ -132,6 +132,7 @@ import os
 import re
 import sqlite3
 import sys
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -140,6 +141,8 @@ DB_PATH = Path({db_path!r})
 TASKS_PATH = Path({tasks_path!r})
 EMAIL_CFG = {email_cfg!r}
 CALENDAR_CFG = {calendar_cfg!r}
+SLACK_CFG = {slack_cfg!r}
+HUBSPOT_CFG = {hubspot_cfg!r}
 
 
 def _load_known(conn):
@@ -147,6 +150,7 @@ def _load_known(conn):
     seen = {{}}
     urgent_seen = {{}}
     handled = set()
+    source_fps = {{}}
     try:
         for adapter, ts in conn.execute("SELECT adapter, since_ts FROM watermarks"):
             wm[adapter] = float(ts)
@@ -156,9 +160,12 @@ def _load_known(conn):
             urgent_seen[k] = h
         for (k,) in conn.execute("SELECT dedupe_key FROM handled_items"):
             handled.add(k)
+        for src, fp in conn.execute("SELECT source, fingerprint FROM source_fingerprints"):
+            if fp:
+                source_fps[src] = fp
     except sqlite3.OperationalError:
         pass
-    return wm, seen, urgent_seen, handled
+    return wm, seen, urgent_seen, handled, source_fps
 
 
 def _fingerprint_imap(cfg):
@@ -235,6 +242,75 @@ def _fingerprint_caldav(cfg):
     return None
 
 
+def _fingerprint_slack(cfg):
+    token_env = cfg.get("token_env", "SLACK_BOT_TOKEN")
+    token = os.environ.get(token_env)
+    channels = cfg.get("channels") or []
+    base_url = str(cfg.get("base_url", "https://slack.com/api")).rstrip("/")
+    if not token or not channels:
+        return []
+    out = []
+    for cid in channels:
+        qs = urllib.parse.urlencode({{"channel": cid, "limit": 1}})
+        req = urllib.request.Request(
+            f"{{base_url}}/conversations.history?{{qs}}", method="GET")
+        req.add_unredirected_header("Authorization", f"Bearer {{token}}")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if data.get("ok"):
+                msgs = data.get("messages") or []
+                if msgs and msgs[0].get("ts"):
+                    out.append(f"slack:{{cid}}:{{msgs[0]['ts']}}")
+        except Exception:
+            continue
+    return out
+
+
+def _fingerprint_hubspot(cfg):
+    token_env = cfg.get("token_env", "HUBSPOT_ACCESS_TOKEN")
+    token = os.environ.get(token_env)
+    objects = cfg.get("objects") or ["deals", "tasks"]
+    base_url = str(cfg.get("base_url", "https://api.hubapi.com")).rstrip("/")
+    owner_id = cfg.get("owner_id")
+    if not token:
+        return []
+    out = []
+    for obj in objects:
+        body = {{
+            "properties": ["hs_lastmodifieddate"],
+            "sorts": [{{"propertyName": "hs_lastmodifieddate",
+                        "direction": "DESCENDING"}}],
+            "limit": 1,
+        }}
+        if owner_id:
+            body["filterGroups"] = [{{"filters": [{{
+                "propertyName": "hubspot_owner_id",
+                "operator": "EQ",
+                "value": str(owner_id),
+            }}]}}]
+        req = urllib.request.Request(
+            f"{{base_url}}/crm/v3/objects/{{obj}}/search",
+            data=json.dumps(body).encode("utf-8"),
+            headers={{"Content-Type": "application/json",
+                      "Accept": "application/json"}},
+            method="POST",
+        )
+        req.add_unredirected_header("Authorization", f"Bearer {{token}}")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            results = data.get("results") or []
+            if results:
+                rec = results[0]
+                rid = rec.get("id", "")
+                mod = (rec.get("properties") or {{}}).get("hs_lastmodifieddate", "")
+                out.append(f"hubspot:{{obj}}:{{rid}}:{{mod}}")
+        except Exception:
+            continue
+    return out
+
+
 def main() -> int:
     if not DB_PATH.is_file():
         return 0
@@ -242,7 +318,7 @@ def main() -> int:
         conn = sqlite3.connect(
             f"file:{{DB_PATH}}?mode=ro", uri=True, timeout=5.0)
         try:
-            wm, seen, urgent_seen, handled = _load_known(conn)
+            wm, seen, urgent_seen, handled, source_fps = _load_known(conn)
         finally:
             conn.close()
     except sqlite3.OperationalError:
@@ -287,6 +363,12 @@ def main() -> int:
         fp = _fingerprint_caldav(CALENDAR_CFG)
         if fp:
             lines.append(fp)
+    if SLACK_CFG:
+        lines.extend(_fingerprint_slack(SLACK_CFG))
+    if HUBSPOT_CFG:
+        lines.extend(_fingerprint_hubspot(HUBSPOT_CFG))
+    for src, fp in sorted(source_fps.items()):
+        lines.append(f"connector:{{src}}:{{fp}}")
 
     lines.sort()
     if lines:
@@ -440,11 +522,32 @@ def ensure_urgent_monitor_script(
             "password_env": str(raw_cal.get(
                 "password_env", "PROACTIVITY_CALDAV_PASSWORD")),
         }
+    raw_slack = config.adapters.get("slack")
+    slack_cfg = None
+    if isinstance(raw_slack, dict) and raw_slack.get("channels") \
+            and str(raw_slack.get("type", "")).lower() not in ("mcp", "tool"):
+        slack_cfg = {
+            "token_env": str(raw_slack.get("token_env", "SLACK_BOT_TOKEN")),
+            "channels": [str(c) for c in raw_slack.get("channels") or []],
+            "base_url": str(raw_slack.get("base_url", "https://slack.com/api")),
+        }
+    raw_hs = config.adapters.get("hubspot")
+    hubspot_cfg = None
+    if isinstance(raw_hs, dict) \
+            and str(raw_hs.get("type", "")).lower() not in ("mcp", "tool"):
+        hubspot_cfg = {
+            "token_env": str(raw_hs.get("token_env", "HUBSPOT_ACCESS_TOKEN")),
+            "objects": [str(o) for o in (raw_hs.get("objects") or ["deals", "tasks"])],
+            "base_url": str(raw_hs.get("base_url", "https://api.hubapi.com")),
+            "owner_id": raw_hs.get("owner_id"),
+        }
     content = _URGENT_MONITOR_TEMPLATE.format(
         db_path=str(config.state_db_path.resolve()),
         tasks_path=str(config.tasks_path.resolve()),
         email_cfg=email_cfg,
         calendar_cfg=calendar_cfg,
+        slack_cfg=slack_cfg,
+        hubspot_cfg=hubspot_cfg,
     )
     if not target.exists() or target.read_text(encoding="utf-8") != content:
         target.write_text(content, encoding="utf-8")
