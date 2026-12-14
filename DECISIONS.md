@@ -296,3 +296,60 @@ not reveal:
   (such as tasks created via `proactivity_upsert_task` before the first
   scheduled look). `start()` now baselines every adapter with no
   watermark at `time.time()` on first start, matching the README.
+
+## 13. Muse-parity v2 roadmap (issues #34 to #41)
+
+Implemented all three roadmap waves on top of the verified v1 skeleton:
+
+- **Look-ahead (#34).** Added optional `SourceAdapter.upcoming(window_start, window_end)`,
+  implemented for `TasksAdapter`, `CalendarAdapter` (including bounded
+  stdlib `RRULE`/`EXDATE` expansion and `RECURRENCE-ID` overrides, with
+  matching `fetch()` verification), and `McpAdapter`/`ToolAdapter`.
+  Date-only (`YYYY-MM-DD`, `VALUE=DATE`) and floating times use the
+  configured `timezone` (falling back to the host's local timezone),
+  with date-only items spanning the full local day so items due today
+  match morning looks. Upcoming reminders dedupe separately in
+  `upcoming_seen` by `(dedupe_key, occurrence_start)`.
+- **Urgent lane (#35).** Added opt-in `proactivity-urgent-sweep` gated
+  by `proactivity-urgent-monitor.py` in `<HERMES_HOME>/scripts/`.
+  The monitor fingerprints `tasks.json`, IMAP (`STATUS UIDVALIDITY
+  UIDNEXT`), and CalDAV (`PROPFIND getctag/getetag`) without storing
+  secrets in the script (operators pass `password_env` names through
+  Hermes's `terminal.env_passthrough` for remote monitoring; MCP/tool
+  adapters are polled by scheduled looks). Urgent looks mark only
+  delivered/decision/executed evidence in `seen_items`, leave
+  non-urgent items unseen and watermarks untouched, and track checked
+  items in `urgent_seen` so idle ticks stay silent.
+- **Volume dial & quiet hours (#36).** Added structured `level`
+  (`off|low|normal|high`) and `quiet_hours` (`HH:MM-HH:MM`) to
+  `PROACTIVITY.md`, enforced in `LookEngine` (`low` drops non-deadline
+  pure info, ranks decisions ahead of deadlines ahead of other items,
+  caps at 2, and leaves capped candidates' evidence unseen so they
+  resurface on the next look; quiet hours defer cleanly without
+  consuming items or moving watermarks).
+- **Goals (#37).** Added `## Goals` / `## Archived goals` in
+  `PROACTIVITY.md`, auto-archiving past target dates on load, and added
+  `add_goal` to `CONSEQUENTIAL_CATEGORIES` so look-back goal proposals
+  always park for approval.
+- **One-tap & structured approvals (#38).** Decision lines now include
+  `#<id>` handles (with rollback of newly created rows if delivery
+  fails), `/proactivity approve <id>` and `/proactivity decide` queue
+  an execution turn via `ctx.inject_message` (requires
+  `plugins.entries.proactivity.allow_gateway_injection: true` on
+  gateway chats) and fall back to plain-text guidance plus
+  `approved_pending_execution` in subsequent briefs when injection is
+  unavailable. Note: Hermes's `ctx.register_approval_transport` is for
+  Hermes's own dangerous-tool approval channel (gated by
+  `security.approval.transport`), not plugin-pushed chat buttons, so it
+  is intentionally not used here.
+- **Activity log & permit history (#39).** Added `look_history` and
+  `permit_history` tables, `/proactivity log [today|week]`,
+  `proactivity_activity_log`, and `/proactivity permits`.
+- **MCP & native Hermes tool connectors (#40).** Added `McpAdapter`
+  (`ctx.call_mcp`, documented with `plugins.entries.proactivity.mcp_allowlist`)
+  and `ToolAdapter` (`ctx.dispatch_tool`) in `proactivity/adapters/mcp_adapter.py`.
+- **Delivered-item feedback (#41).** Added `delivered_feedback` and
+  `handled_items` tables, `proactivity_feedback`, `/proactivity feedback`,
+  and `brief["recent_feedback"]`. Marking an item `handled` suppresses
+  subsequent resurfacing of its evidence items; `never` adds to the
+  never-list in one step.

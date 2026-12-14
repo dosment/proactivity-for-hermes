@@ -85,6 +85,8 @@ class RegistrationTests(unittest.TestCase):
                 "proactivity_list_pending",
                 "proactivity_resolve_pending",
                 "proactivity_update_preferences",
+                "proactivity_activity_log",
+                "proactivity_feedback",
                 "proactivity_lookback_due",
                 "proactivity_upsert_task",
             })

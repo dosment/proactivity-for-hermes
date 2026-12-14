@@ -38,14 +38,18 @@ from __future__ import annotations
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Callable, Optional
 
 from .adapters.base import Item, SourceAdapter
+from .adapters.tasks_local import parse_due_timestamp
 from .delivery import DeliveryRouter
 from .gates import (ActionVerdict, Candidate, Judge, PermissionsGate,
                     VerificationGate, VerifiedCandidate, normalize_category)
 from .preferences import Preferences
 from .state import StateStore
+
+LOW_LEVEL_CAP = 2
 
 LOOKBACK_NOTE = (
     "These are finished conversations, not source items. Read each "
@@ -66,11 +70,31 @@ def _format_line(line: str, verified: bool) -> str:
     return f"From our conversation (unverified): {line}"
 
 
+def _occurrence_start(item: Item, tz=None) -> float:
+    """Stable occurrence timestamp for an upcoming item (issue #34)."""
+    starts = item.payload.get("starts_at")
+    if starts is not None:
+        return float(starts)
+    due_ts = parse_due_timestamp(item.payload.get("due"), tz=tz)
+    if due_ts is not None:
+        return due_ts
+    return float(item.timestamp)
+
+
+def _has_deadline(cand: Candidate) -> bool:
+    for item in cand.evidence:
+        if item.payload.get("due") or item.payload.get("starts_at") is not None:
+            return True
+    return False
+
+
 @dataclass
 class LookReport:
     window: str
     paused: bool = False
+    deferred_quiet_hours: bool = False
     items_briefed: int = 0
+    upcoming_briefed: int = 0
     candidates: int = 0
     delivered: list = field(default_factory=list)   # summaries delivered
     decisions: list = field(default_factory=list)   # pending ids delivered
@@ -83,6 +107,8 @@ class LookReport:
     invalid_candidates: int = 0  # malformed dicts skipped (issue #25)
     held: int = 0
     blocked_by_preferences: int = 0
+    blocked_topics: list = field(default_factory=list)
+    capped_by_level: int = 0
     # (candidate, fresh_items) pairs whose evidence changed in the
     # agent path: the session resubmits them once (issue #6).
     changed: list = field(default_factory=list)
@@ -106,7 +132,9 @@ class LookReport:
             "brief_id": self.brief_id,
             "follow_up_brief_id": self.follow_up_brief_id,
             "paused": self.paused,
+            "deferred_quiet_hours": self.deferred_quiet_hours,
             "items_briefed": self.items_briefed,
+            "upcoming_briefed": self.upcoming_briefed,
             "candidates": self.candidates,
             "delivered": self.delivered,
             "decisions": self.decisions,
@@ -117,6 +145,8 @@ class LookReport:
             "invalid_candidates": self.invalid_candidates,
             "held": self.held,
             "blocked_by_preferences": self.blocked_by_preferences,
+            "blocked_topics": self.blocked_topics,
+            "capped_by_level": self.capped_by_level,
             "changed": [
                 {"candidate": cand.to_dict(),
                  "fresh_items": [i.to_dict() for i in fresh]}
@@ -132,20 +162,48 @@ class LookEngine:
     def __init__(self, state: StateStore, adapters: dict[str, SourceAdapter],
                  preferences: Preferences, router: DeliveryRouter,
                  idle_delay_seconds: float = 1800.0,
-                 held_max_attempts: int = 3):
+                 held_max_attempts: int = 3,
+                 lookahead_hours: Optional[dict] = None,
+                 urgent_overrides_quiet_hours: bool = False,
+                 now_fn: Optional[Callable[[], datetime]] = None,
+                 tz=None):
         self.state = state
         self.adapters = adapters
         self.preferences = preferences
         self.router = router
         self.idle_delay_seconds = idle_delay_seconds
         self.held_max_attempts = held_max_attempts
+        self.lookahead_hours = dict(lookahead_hours) if lookahead_hours is not None else {
+            "morning": 36.0,
+            "afternoon": 0.0,
+            "evening": 30.0,
+        }
+        self.urgent_overrides_quiet_hours = bool(urgent_overrides_quiet_hours)
+        self._now_fn = now_fn or datetime.now
+        self._tz = tz
         # window -> brief_id, a convenience so submit can find the
         # persisted brief when the caller does not pass the id.
         self._window_briefs: dict[str, str] = {}
 
+    def _is_quiet_for(self, window: str) -> bool:
+        if window == "urgent" and self.urgent_overrides_quiet_hours:
+            return False
+        return self.preferences.is_quiet(self._now_fn())
+
+    def _lookahead_hours_for(self, window: str) -> float:
+        if window in ("lookback", "urgent"):
+            return 0.0
+        hours = float(self.lookahead_hours.get(window, 0.0))
+        if self.preferences.level == "low" and window != "morning":
+            return 0.0
+        if self.preferences.level == "high" and hours <= 0.0:
+            return 36.0
+        return hours
+
     # -- polling ------------------------------------------------------------
 
-    def _poll_new(self) -> tuple[list[Item], dict[str, float], list[str]]:
+    def _poll_new(self, urgent: bool = False
+                  ) -> tuple[list[Item], dict[str, float], list[str]]:
         """Returns (new_items, new_watermarks, ok_adapters).
 
         Any adapter exception is contained per adapter (issue #9): one
@@ -176,23 +234,71 @@ class LookEngine:
                     watermark,
                     min(max(i.timestamp for i in polled), now))
             for item in polled:
-                if self.state.is_new_or_changed(
-                        item.dedupe_key, item.content_hash()):
-                    items.append(item)
+                if self.state.is_handled(item.dedupe_key):
+                    continue
+                content_hash = item.content_hash()
+                if not self.state.is_new_or_changed(
+                        item.dedupe_key, content_hash):
+                    continue
+                if urgent and not self.state.is_urgent_new(
+                        item.dedupe_key, content_hash):
+                    continue
+                items.append(item)
         return items, watermarks, ok
+
+    def _poll_upcoming(self, window: str) -> list[tuple[Item, float]]:
+        """Poll adapters for upcoming events/tasks inside the window's
+        configured look-ahead horizon (issue #34)."""
+        hours = self._lookahead_hours_for(window)
+        if hours <= 0.0:
+            return []
+        now = time.time()
+        end = now + hours * 3600.0
+        results: list[tuple[Item, float]] = []
+        seen_pairs: set[tuple[str, float]] = set()
+        for name, adapter in self.adapters.items():
+            try:
+                upcoming = adapter.upcoming(now, end)
+            except Exception as exc:
+                self.state.log("error", "adapter_upcoming_failed",
+                               f"{name}: {exc}")
+                continue
+            for item in upcoming or []:
+                if self.state.is_handled(item.dedupe_key):
+                    continue
+                occ_start = _occurrence_start(item, tz=self._tz)
+                pair = (item.dedupe_key, occ_start)
+                if pair in seen_pairs:
+                    continue
+                if self.state.is_upcoming_seen(item.dedupe_key, occ_start):
+                    continue
+                seen_pairs.add(pair)
+                results.append((item, occ_start))
+        return results
 
     # -- brief ----------------------------------------------------------------
 
-    def build_brief(self, window: str, items: list[Item]) -> dict:
+    def build_brief(self, window: str, items: list[Item],
+                    upcoming_items: Optional[list[Item]] = None) -> dict:
+        upcoming_list = [i.to_dict() for i in (upcoming_items or [])]
+        changed_list = [i.to_dict() for i in items]
         brief = {
             "window": window,
-            "items": [i.to_dict() for i in items],
+            "items": changed_list,
+            "changed": changed_list,
+            "upcoming": upcoming_list,
             "preferences": {
                 "tell_about": self.preferences.tell_about,
                 "never_about": self.preferences.never_about,
+                "goals": self.preferences.goals,
                 "windows": self.preferences.windows,
+                "level": self.preferences.level,
+                "quiet_hours": self.preferences.quiet_hours,
                 "permits": sorted(self.preferences.permits),
             },
+            "recent_feedback": self.state.recent_feedback(),
+            "approved_pending_execution": self.state.list_pending(
+                status="approved"),
         }
         if window == "lookback":
             brief["lookbacks"] = self.state.due_lookbacks(
@@ -201,18 +307,39 @@ class LookEngine:
         return brief
 
     def collect_brief(self, window: str) -> dict:
+        if self.preferences.is_paused():
+            return {"window": window, "paused": True, "items": [],
+                    "changed": [], "upcoming": []}
+        if self._is_quiet_for(window):
+            self.state.log("info", "look_deferred_quiet_hours",
+                           f"window={window}")
+            return {"window": window, "paused": True, "quiet_hours": True,
+                    "items": [], "changed": [], "upcoming": []}
         if window == "lookback":
             # Issue #2: the look-back reviews conversations only. It
             # must not consume source items the scheduled looks need.
             items, watermarks = [], {}
+            upcoming_pairs: list[tuple[Item, float]] = []
+        elif window == "urgent":
+            # Issue #35: urgent lane polls since current watermarks but
+            # never advances watermarks.
+            items, _wm, _ok = self._poll_new(urgent=True)
+            watermarks = {}
+            upcoming_pairs = []
         else:
             items, watermarks, _ok = self._poll_new()
-        brief = self.build_brief(window, items)
+            upcoming_pairs = self._poll_upcoming(window)
+        upcoming_items = [it for it, _occ in upcoming_pairs]
+        brief = self.build_brief(window, items, upcoming_items=upcoming_items)
         brief_id = uuid.uuid4().hex
         lookback_ids = [e["session_id"] for e in brief.get("lookbacks", [])]
+        upcoming_payload = [
+            {"item": it.to_dict(), "occurrence_start": occ}
+            for it, occ in upcoming_pairs
+        ]
         self.state.save_brief(
             brief_id, window, [i.to_dict() for i in items],
-            watermarks, lookback_ids)
+            watermarks, lookback_ids, upcoming=upcoming_payload)
         self._window_briefs[window] = brief_id
         brief["brief_id"] = brief_id
         return brief
@@ -336,22 +463,39 @@ class LookEngine:
                 executor: Optional[Callable] = None,
                 delivery_mode: str = "router",
                 lookback_ids: Optional[list] = None,
-                invalid_candidates: int = 0) -> LookReport:
+                invalid_candidates: int = 0,
+                upcoming_pairs: Optional[list[tuple[Item, float]]] = None
+                ) -> LookReport:
         dry = self.router.dry_run
+        upcoming_pairs = upcoming_pairs or []
         report = LookReport(window=window, items_briefed=len(items),
+                            upcoming_briefed=len(upcoming_pairs),
                             candidates=len(candidates),
                             dry_run=dry,
                             invalid_candidates=invalid_candidates)
         report.report_id = uuid.uuid4().hex[:12]
+
+        # Issue #36: enforce quiet hours in code. Deferring here consumes
+        # nothing so items stay ready for the next look outside quiet hours.
+        if self._is_quiet_for(window):
+            report.paused = True
+            report.deferred_quiet_hours = True
+            self.state.log("info", "look_deferred_quiet_hours",
+                           f"window={window}")
+            return report
+
         context = {"window": window,
                    "lookback_ids": set(lookback_ids or [])}
 
         # Preferences enforcement: never-surface topics die here, in code,
         # regardless of what the model proposed.
         visible: list[Candidate] = []
+        blocked_topics: list[str] = []
         for cand in candidates:
-            if self.preferences.is_blocked(self._block_text(cand)):
+            topic = self.preferences.blocked_by(self._block_text(cand))
+            if topic is not None:
                 report.blocked_by_preferences += 1
+                blocked_topics.append(topic)
             else:
                 visible.append(cand)
 
@@ -364,9 +508,13 @@ class LookEngine:
             self.state.log("info", "candidate_rejected",
                            f"window={window}: {cand.summary}")
 
-        # Held candidates from earlier looks get re-verified too.
-        held_passed, still_held, held_changed, held_plan = \
-            self._retry_held(gate, context, judge)
+        # Held candidates from earlier looks get re-verified too (skipped
+        # in the urgent lane so urgent stays focused on time-critical items).
+        if window == "urgent":
+            held_passed, still_held, held_changed, held_plan = [], 0, [], []
+        else:
+            held_passed, still_held, held_changed, held_plan = \
+                self._retry_held(gate, context, judge)
         report.changed.extend(held_changed)
         report.held = len(outcome.held) + still_held
 
@@ -379,15 +527,55 @@ class LookEngine:
         def unblocked(verified_list):
             kept = []
             for vc in verified_list:
-                if self.preferences.is_blocked(
-                        self._block_text(vc.candidate)):
+                topic = self.preferences.blocked_by(
+                    self._block_text(vc.candidate))
+                if topic is not None:
                     report.blocked_by_preferences += 1
+                    blocked_topics.append(topic)
                 else:
                     kept.append(vc)
             return kept
 
         passed_now = unblocked(outcome.passed)
         held_passed = unblocked(held_passed)
+        report.blocked_topics = blocked_topics
+
+        # Issue #36: enforce volume dial in code (low level drops pure
+        # info without action/deadline, ranks decisions and deadlines
+        # ahead of lower-priority candidates, caps at LOW_LEVEL_CAP, and
+        # leaves capped candidates' evidence unseen so nothing is lost).
+        surviving = passed_now + held_passed
+        capped_items: list[Item] = []
+        if self.preferences.level == "low":
+            permits_preview = PermissionsGate(
+                self.state, self.preferences.permits)
+            filtered: list[VerifiedCandidate] = []
+            for vc in surviving:
+                c = vc.candidate
+                if c.kind == "information" and not c.action \
+                        and not _has_deadline(c):
+                    report.capped_by_level += 1
+                else:
+                    filtered.append(vc)
+
+            def _priority(vc: VerifiedCandidate) -> int:
+                c = vc.candidate
+                verdict, _r = permits_preview.classify(c)
+                if c.kind == "decision" or (c.action and verdict == "park"):
+                    return 0
+                if _has_deadline(c):
+                    return 1
+                return 2
+
+            # Python's sort is stable, preserving model order within each tier.
+            ranked = sorted(filtered, key=_priority)
+            if len(ranked) > LOW_LEVEL_CAP:
+                overflow = ranked[LOW_LEVEL_CAP:]
+                report.capped_by_level += len(overflow)
+                for vc in overflow:
+                    capped_items.extend(vc.candidate.evidence)
+                ranked = ranked[:LOW_LEVEL_CAP]
+            surviving = ranked
 
         # Persist newly held candidates (never in dry-run). This is
         # safe even if delivery later fails: nothing was delivered,
@@ -401,26 +589,47 @@ class LookEngine:
 
         permits = PermissionsGate(self.state, self.preferences.permits)
         verdicts: list[ActionVerdict] = permits.apply(
-            passed_now + held_passed, executor=executor, persist=False)
+            surviving, executor=executor, persist=False)
+
+        # Pre-allocate decision IDs so delivered lines carry short
+        # handles `#<id>` (issue #38). Track newly inserted IDs so a
+        # failed delivery rolls them back cleanly (issue #18).
+        decision_pids: dict[int, Optional[int]] = {}
+        newly_created_pids: list[int] = []
+        if not dry:
+            for idx, verdict in enumerate(verdicts):
+                if verdict.verdict != "execute" and verdict.candidate.action:
+                    cand = verdict.candidate
+                    category = normalize_category(
+                        cand.action.get("category", ""))
+                    existing = self.state.find_pending(
+                        category, cand.summary, cand.action or {})
+                    if existing is not None:
+                        decision_pids[idx] = int(existing["id"])
+                    else:
+                        pid = self.state.add_pending(
+                            category=category,
+                            summary=cand.summary,
+                            action=cand.action,
+                            evidence=cand.evidence_refs(),
+                        )
+                        decision_pids[idx] = pid
+                        newly_created_pids.append(pid)
 
         # Compose the message and the tentative outcome lists. State
-        # changes for verdicts (pending rows, execution hand-back rows,
-        # delivered log) happen only after delivery is assured.
+        # changes for verdicts (execution hand-back rows, delivered log)
+        # happen only after delivery is assured.
         lines: list[str] = []
         report_entries: list[dict] = []
         delivered_summaries: list[str] = []
-        pending_verdicts: list[ActionVerdict] = []
+        pending_verdicts: list[tuple[int, ActionVerdict]] = []
         execute_verdicts: list[tuple[ActionVerdict, dict]] = []
-        for verdict in verdicts:
+        for idx, verdict in enumerate(verdicts):
             cand = verdict.candidate
             if verdict.verdict == "execute":
                 if cand.action:
                     if executor is not None:
                         if dry:
-                            # Issue #11: a dry run performs nothing.
-                            # The gate was called with persist=False,
-                            # so the executor has not run; do not run
-                            # it here either, and do not claim "Done".
                             line = _format_line(
                                 f"Would run: {cand.summary} "
                                 "(dry run; nothing was executed)",
@@ -429,10 +638,6 @@ class LookEngine:
                             report_entries.append(
                                 {"type": "static", "text": line})
                         else:
-                            # Code-driven path: the gate rendered the
-                            # verdict only (persist=False), so the
-                            # executor runs here, before delivery,
-                            # because its output may be the content.
                             executor(cand)
                             report.executed.append(cand.summary)
                             line = _format_line(
@@ -450,11 +655,6 @@ class LookEngine:
                         execute_verdicts.append((verdict, entry))
                         report_entries.append(entry)
                         if delivery_mode == "final_response":
-                            # Issue #27: nothing has executed yet at
-                            # submit time. Never claim "Done" before
-                            # the session runs the action and confirms
-                            # via proactivity_resolve_pending +
-                            # proactivity_finalize_report.
                             line = _format_line(
                                 f"Approved, not yet run: {cand.summary} "
                                 "(permitted category; not confirmed done)",
@@ -473,11 +673,19 @@ class LookEngine:
                     report_entries.append({"type": "static", "text": line})
             else:
                 if cand.action:
-                    pending_verdicts.append(verdict)
-                    line = _format_line(
-                        f"Decision needed: {cand.summary} "
-                        "(reply to approve or decline)",
-                        verdict.verified)
+                    pending_verdicts.append((idx, verdict))
+                    pid = decision_pids.get(idx)
+                    if pid is not None:
+                        line = _format_line(
+                            f"Decision needed (#{pid}): {cand.summary} "
+                            f"(reply, or /proactivity approve {pid} / "
+                            f"decline {pid})",
+                            verdict.verified)
+                    else:
+                        line = _format_line(
+                            f"Decision needed: {cand.summary} "
+                            "(reply to approve or decline)",
+                            verdict.verified)
                     lines.append(line)
                     report_entries.append({"type": "static", "text": line})
                 else:
@@ -492,23 +700,16 @@ class LookEngine:
             header = f"Proactivity {window} look:"
             report.text = "\n".join([header] + [f"- {l}" for l in lines])
             if delivery_mode == "final_response" and not dry:
-                # Scheduled look: ctx.post_message has no conversation
-                # to post into from a cron run, so the cron session
-                # returns this text as its final response and Hermes
-                # delivers it to the job's target. Record it as
-                # delivered on that basis; the alternative silently
-                # loses the message. The report id is logged so a
-                # mismatch between report and delivery can be traced
-                # (issue #12).
                 report.final_response = report.text
             else:
                 delivered_ok = self.router.deliver(report.text)
         report.delivery_failed = not delivered_ok
 
         if not delivered_ok:
-            # Issue #18: a failed delivery consumes nothing. No items
-            # marked seen, no watermark movement, no look-backs done,
-            # no pending rows, no execution hand-backs.
+            # Issue #18: a failed delivery consumes nothing. Roll back
+            # any newly created pending rows so retries never duplicate.
+            for pid in newly_created_pids:
+                self.state.delete_pending(pid)
             self.state.log("error", "delivery_failed",
                            f"window={window} report={report.report_id}")
             return report
@@ -531,9 +732,8 @@ class LookEngine:
             self.state.record_delivered(
                 verdict.candidate.kind, verdict.candidate.summary,
                 route, verdict.candidate.evidence_refs())
-        for verdict in pending_verdicts:
-            report.decisions.append(permits._persist_pending(
-                verdict.candidate))
+        for idx, _verdict in pending_verdicts:
+            report.decisions.append(decision_pids[idx])
         for verdict, entry in execute_verdicts:
             cand = verdict.candidate
             category = normalize_category(
@@ -541,8 +741,6 @@ class LookEngine:
             pid = self.state.add_pending(
                 category=category, summary=cand.summary,
                 action=cand.action, evidence=cand.evidence_refs())
-            # Pre-approved by the permit list; the session executes it
-            # and closes it with decision "done" or "failed" (issues #4, #27).
             self.state.transition_pending_status(pid, "pending", "approved")
             entry["pending_id"] = pid
             report.to_execute.append(
@@ -550,19 +748,60 @@ class LookEngine:
         if delivery_mode == "final_response" and report_entries:
             self.state.save_report(report.report_id, window, report_entries)
 
-        # Bookkeeping: briefed items are marked seen and watermarks
-        # advance. While a candidate is held its retry rides on the
-        # held_candidates row; if the hold later expires, _apply_held_plan
-        # unmarks its evidence and rewinds the source watermark so it can
-        # resurface once the source recovers (issue #29).
-        for item in items:
-            self.state.mark_seen(item)
-        for name, ts in watermarks.items():
-            self.state.set_watermark(name, ts)
-        if window == "lookback":
-            for session_id in lookback_ids or []:
-                self.state.mark_lookback_done(session_id)
-        self._apply_held_plan(held_plan)
+        # Bookkeeping differs for the urgent lane (issue #35): urgent
+        # marks ONLY evidence items of delivered/decision/executed
+        # candidates in seen_items (so they aren't repeated next look),
+        # leaves non-urgent items unseen and watermarks untouched, and
+        # marks all briefed items in urgent_seen so empty ticks stay quiet.
+        if window == "urgent":
+            urgent_delivered_keys = {
+                i.dedupe_key
+                for v in verdicts
+                for i in v.candidate.evidence
+            }
+            for item in items:
+                self.state.mark_urgent_seen(item)
+                if item.dedupe_key in urgent_delivered_keys:
+                    self.state.mark_seen(item)
+        else:
+            delivered_keys = {
+                i.dedupe_key
+                for v in verdicts
+                for i in v.candidate.evidence
+            }
+            capped_only_items = [
+                i for i in capped_items if i.dedupe_key not in delivered_keys
+            ]
+            capped_keys = {i.dedupe_key for i in capped_only_items}
+            for item in items:
+                if item.dedupe_key not in capped_keys:
+                    self.state.mark_seen(item)
+            for name, ts in watermarks.items():
+                self.state.set_watermark(name, ts)
+            for item in capped_only_items:
+                self.state.rewind_watermark(item.source, item.timestamp - 1e-3)
+            for u_item, occ_start in upcoming_pairs:
+                if u_item.dedupe_key not in capped_keys:
+                    self.state.mark_upcoming_seen(u_item.dedupe_key, occ_start)
+            if window == "lookback":
+                for session_id in lookback_ids or []:
+                    self.state.mark_lookback_done(session_id)
+            self._apply_held_plan(held_plan)
+
+        # Record structured activity log entry (issue #39).
+        self.state.record_look_history(report.report_id, window, {
+            "delivered": list(report.delivered),
+            "executed": list(report.executed),
+            "execute_action_ids": [a["id"] for a in report.to_execute
+                                   if a.get("id") is not None],
+            "decision_ids": [pid for pid in report.decisions
+                             if pid is not None],
+            "dropped": report.dropped,
+            "rejected": report.rejected,
+            "held": report.held,
+            "blocked_topics": list(report.blocked_topics),
+            "capped_by_level": report.capped_by_level,
+        })
         self.state.log(
             "info", "look_completed",
             f"report={report.report_id} window={window} "
@@ -623,37 +862,57 @@ class LookEngine:
         if self.preferences.is_paused():
             self.state.log("info", "look_skipped_paused", f"window={window}")
             return LookReport(window=window, paused=True)
+        if self._is_quiet_for(window):
+            self.state.log("info", "look_deferred_quiet_hours",
+                           f"window={window}")
+            return LookReport(window=window, paused=True,
+                              deferred_quiet_hours=True)
         if window == "lookback":
             items, watermarks = [], {}
+            upcoming_pairs: list[tuple[Item, float]] = []
+        elif window == "urgent":
+            items, _wm, _ok = self._poll_new(urgent=True)
+            watermarks = {}
+            upcoming_pairs = []
         else:
             items, watermarks, _ok = self._poll_new()
-        brief = self.build_brief(window, items)
+            upcoming_pairs = self._poll_upcoming(window)
+        upcoming_items = [it for it, _occ in upcoming_pairs]
+        brief = self.build_brief(window, items, upcoming_items=upcoming_items)
         lookback_ids = [e["session_id"] for e in brief.get("lookbacks", [])]
         candidates: list[Candidate] = []
         invalid = 0
-        if judge is not None and (items or lookback_ids):
+        if judge is not None and (items or upcoming_items or lookback_ids):
             try:
                 raw = judge(brief) or []
             except Exception as exc:
                 self.state.log("error", "judge_failed", str(exc))
                 raw = []
-            items_by_key = {i.dedupe_key: i for i in items}
+            items_by_key = {i.dedupe_key: i for i in upcoming_items}
+            items_by_key.update({i.dedupe_key: i for i in items})
             candidates, invalid = self._parse_candidates(raw, items_by_key)
         return self._finish(window, items, watermarks, candidates,
                             judge=judge, executor=executor,
                             lookback_ids=lookback_ids,
-                            invalid_candidates=invalid)
+                            invalid_candidates=invalid,
+                            upcoming_pairs=upcoming_pairs)
 
     def submit_candidates(self, window: str, candidate_dicts: list[dict],
                           brief_id: Optional[str] = None,
                           judge: Optional[Judge] = None,
                           delivery_mode: str = "router") -> LookReport:
-        # A pause set after the brief was collected still stops the
-        # delivery (issue #10), and the brief stays unconsumed.
+        # A pause or quiet window set after the brief was collected still
+        # stops delivery (issues #10, #36), and the brief stays unconsumed.
         if self.preferences.is_paused():
             self.state.log("info", "submit_skipped_paused",
                            f"window={window}")
             return LookReport(window=window, paused=True,
+                              brief_id=brief_id)
+        if self._is_quiet_for(window):
+            self.state.log("info", "look_deferred_quiet_hours",
+                           f"window={window}")
+            return LookReport(window=window, paused=True,
+                              deferred_quiet_hours=True,
                               brief_id=brief_id)
         resolved_id = brief_id or self._window_briefs.get(window)
         if resolved_id is None:
@@ -666,12 +925,17 @@ class LookEngine:
                 f"brief {resolved_id} is unknown or expired; "
                 "collect a fresh brief")
         items = [Item.from_dict(d) for d in stored["items"]]
+        upcoming_pairs = [
+            (Item.from_dict(u["item"]), float(u["occurrence_start"]))
+            for u in stored.get("upcoming") or []
+        ]
         watermarks = {k: float(v)
                       for k, v in stored["watermarks"].items()}
         lookback_ids = list(stored["lookback_ids"])
         # Parse before consuming anything: a malformed candidate must
         # not destroy the brief or abort the batch (issue #25).
-        items_by_key = {i.dedupe_key: i for i in items}
+        items_by_key = {it.dedupe_key: it for it, _occ in upcoming_pairs}
+        items_by_key.update({i.dedupe_key: i for i in items})
         candidates, invalid = self._parse_candidates(
             candidate_dicts, items_by_key)
         self.state.delete_brief(resolved_id)
@@ -680,7 +944,8 @@ class LookEngine:
         report = self._finish(window, items, watermarks, candidates,
                               judge=judge, delivery_mode=delivery_mode,
                               lookback_ids=lookback_ids,
-                              invalid_candidates=invalid)
+                              invalid_candidates=invalid,
+                              upcoming_pairs=upcoming_pairs)
         report.brief_id = resolved_id
         if report.changed and not report.dry_run:
             # Issue #6: the brief above is consumed, but changed
