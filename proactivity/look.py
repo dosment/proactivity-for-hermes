@@ -290,11 +290,13 @@ class LookEngine:
             elif self._now_fn is datetime.now:
                 now = datetime.now(tz)
         cron_day = (now.weekday() + 1) % 7  # 0=Sunday, like cron
-        if cron_day in days:
-            return False
-        self.state.log("info", "look_skipped_day_rule",
-                       f"window={window} day={cron_day}")
-        return True
+        return cron_day not in days
+
+    def _log_day_skip(self, window: str) -> None:
+        # Logged at the deferral sites, never in a dry run (issue #11).
+        if not self.router.dry_run:
+            self.state.log("info", "look_skipped_day_rule",
+                           f"window={window}")
 
     def _is_quiet_for(self, window: str) -> bool:
         if window == "urgent" and self.urgent_overrides_quiet_hours:
@@ -744,6 +746,7 @@ class LookEngine:
             return {"window": window, "paused": True, "items": [],
                     "changed": [], "upcoming": []}
         if self._day_excluded(window):
+            self._log_day_skip(window)
             return {"window": window, "paused": True, "day_rule": True,
                     "items": [], "changed": [], "upcoming": []}
         if self._is_quiet_for(window):
@@ -985,6 +988,7 @@ class LookEngine:
         # Issue #36: enforce quiet hours in code. Deferring here consumes
         # nothing so items stay ready for the next look outside quiet hours.
         if self._day_excluded(window):
+            self._log_day_skip(window)
             report.paused = True
             report.deferred_day_rule = True
             return report
@@ -1598,6 +1602,7 @@ class LookEngine:
             self.state.log("info", "look_skipped_paused", f"window={window}")
             return LookReport(window=window, paused=True)
         if self._day_excluded(window):
+            self._log_day_skip(window)
             return LookReport(window=window, paused=True,
                               deferred_day_rule=True)
         if self._is_quiet_for(window):
@@ -1649,6 +1654,7 @@ class LookEngine:
             return LookReport(window=window, paused=True,
                               brief_id=brief_id)
         if self._day_excluded(window):
+            self._log_day_skip(window)
             return LookReport(window=window, paused=True,
                               deferred_day_rule=True, brief_id=brief_id)
         if self._is_quiet_for(window):
