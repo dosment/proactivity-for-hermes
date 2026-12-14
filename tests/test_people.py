@@ -182,6 +182,37 @@ class IdentityTests(unittest.TestCase):
                          .payload["owner_name"], "77")
         self.assertTrue(b._owners_failed)
 
+    def test_hubspot_owner_lookup_retries_transient_errors(self):
+        from proactivity.adapters.base import SourceUnavailable
+        state = {"fail": True, "calls": 0}
+
+        def request(method, path, body):
+            state["calls"] += 1
+            if state["fail"]:
+                raise SourceUnavailable("HubSpot HTTP 503 on GET owners")
+            return {"firstName": "Colby", "lastName": "Smith"}
+        a = HubSpotAdapter({"_request": request})
+        self.assertEqual(a._owner_name("77"), "77")
+        self.assertFalse(a._owners_failed)
+        self.assertNotIn("77", a._owner_cache)
+        self.assertEqual(a._owner_name("77"), "77")  # cooling down
+        self.assertEqual(state["calls"], 1)
+        state["fail"] = False
+        a._owners_retry_at = 0.0
+        self.assertEqual(a._owner_name("77"), "Colby Smith")
+
+    def test_first_name_fallback_skips_short_and_shared_names(self):
+        prefs = parse_preferences(
+            "## People\n\n- Alex Chen: my boss\n"
+            "- Alex Vendor: low priority\n- Al Green: key client\n"
+            "- Dr. Patel: advisor\n- Colby Smith: my boss\n")
+        self.assertIsNone(prefs.person_in("Alex wants a call"))
+        self.assertEqual(prefs.person_in("Alex Chen wants a call"),
+                         "Alex Chen")
+        self.assertIsNone(prefs.person_in("Al sent the file"))
+        self.assertIsNone(prefs.person_in("Dr. Smith called"))
+        self.assertEqual(prefs.person_in("Colby asked"), "Colby Smith")
+
 
 if __name__ == "__main__":
     unittest.main()

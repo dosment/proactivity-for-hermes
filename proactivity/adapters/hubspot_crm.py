@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -123,6 +124,7 @@ class HubSpotAdapter(SourceAdapter):
         self._request = settings.get("_request")
         self._owner_cache: dict[str, str] = {}
         self._owners_failed = False
+        self._owners_retry_at = 0.0
 
     def coverage(self, live: bool = False) -> Optional[dict]:
         owner = (f"owned by owner {self.owner_id}" if self.owner_id
@@ -234,23 +236,34 @@ class HubSpotAdapter(SourceAdapter):
             payload=payload,
         )
 
+    _OWNER_RETRY_SECONDS = 600.0
+
     def _owner_name(self, owner_id: str) -> str:
         """Cached owner display name (GET /crm/v3/owners/{id}). Falls
-        back to the id when the token lacks crm.objects.owners.read or
-        the call fails; one failure stops lookups for this process."""
+        back to the id when the lookup is unavailable. A missing scope
+        or bad token stops lookups for the life of the process; a
+        transient error is retried after 10 minutes, and the id
+        fallback is not cached so the real name can replace it."""
         if owner_id in self._owner_cache:
             return self._owner_cache[owner_id]
-        name = owner_id
-        if not self._owners_failed:
-            try:
-                data = self._api("GET", f"/crm/v3/owners/{owner_id}")
-                if isinstance(data, dict):
-                    full = " ".join(p for p in (
-                        str(data.get("firstName") or "").strip(),
-                        str(data.get("lastName") or "").strip()) if p)
-                    name = full or str(data.get("email") or owner_id)
-            except SourceUnavailable:
+        if self._owners_failed or time.time() < self._owners_retry_at:
+            return owner_id
+        try:
+            data = self._api("GET", f"/crm/v3/owners/{owner_id}")
+        except SourceUnavailable as exc:
+            from ..health import classify_error
+            if classify_error(exc)[0] == "auth":
                 self._owners_failed = True
+            else:
+                self._owners_retry_at = \
+                    time.time() + self._OWNER_RETRY_SECONDS
+            return owner_id
+        name = owner_id
+        if isinstance(data, dict):
+            full = " ".join(p for p in (
+                str(data.get("firstName") or "").strip(),
+                str(data.get("lastName") or "").strip()) if p)
+            name = full or str(data.get("email") or owner_id)
         self._owner_cache[owner_id] = name
         return name
 

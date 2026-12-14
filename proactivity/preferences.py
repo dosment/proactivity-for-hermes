@@ -131,6 +131,10 @@ def _match_entry(entries, text: str) -> Optional[str]:
     return None
 
 
+_HONORIFICS = frozenset(
+    ("mr", "mrs", "ms", "mx", "dr", "prof", "sir", "rev"))
+
+
 @dataclass
 class Preferences:
     tell_about: list = field(default_factory=list)
@@ -185,8 +189,27 @@ class Preferences:
         hit = _match_entry(names, text)
         if hit is not None:
             return hit
-        # First names alone also match ("Colby Smith" note, "Colby" text).
-        firsts = {n.split()[0]: n for n in names if " " in n}
+        # First names alone also match ("Colby Smith" note, "Colby"
+        # text), but not short tokens or honorifics ("Al", "Dr."), and
+        # not a first name shared with someone else in People, since
+        # then the text could mean either person.
+        counts: dict[str, int] = {}
+        for entry in self.people:
+            name = entry.partition(":")[0].strip()
+            if name:
+                key = name.split()[0].lower()
+                counts[key] = counts.get(key, 0) + 1
+        firsts = {}
+        for n in names:
+            parts = n.split()
+            if len(parts) < 2:
+                continue
+            first = parts[0]
+            key = first.lower()
+            if len(first.rstrip(".")) < 3 or key.rstrip(".") in _HONORIFICS \
+                    or counts.get(key, 0) > 1:
+                continue
+            firsts[first] = n
         first = _match_entry(list(firsts), text)
         return firsts.get(first) if first else None
 
