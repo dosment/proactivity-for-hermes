@@ -53,6 +53,20 @@ each look (what matters, what to prepare, what to leave alone).
   after `held_max_attempts` tries (default 3). A candidate whose
   citations do not resolve to briefed items is rejected outright.
   Nothing source-backed is delivered unverified.
+- **Source health.** A broken source is not mistaken for a quiet one.
+  Each scheduled look records whether every source polled, with a
+  sanitized error class (`auth`, `rate_limit`, `network`, `other`; raw
+  error text is never stored). Once a source has failed 3 scheduled
+  looks in a row or for 24 hours, the next look carries one plain
+  line such as "HubSpot has been unreachable since Tue Dec 15, 09:00
+  (sign-in or permission error). Proactivity is running without it.",
+  repeated at most once a week while the outage lasts. If you were
+  told about an outage, one short recovery note follows when the
+  source is back; shorter blips recover silently. While a source is
+  down its held candidates do not burn retry attempts (a 14-day age
+  cap still applies). The urgent lane does not count toward the
+  threshold. `/proactivity status` shows `source_health` per source:
+  `ok`, `failing` (since when, error class, held items) or `unknown`.
 - **Preferences and permissions.** `PROACTIVITY.md` records what to
   surface, what to never surface, delivery windows, and which action
   categories the agent may perform unasked. Consequential categories
@@ -153,7 +167,8 @@ directory to override defaults:
   watermarks move, no decisions are recorded. Use it to inspect
   behavior safely on a live install.
 - `held_max_attempts`: how many looks re-verify a held candidate
-  before it expires (default 3).
+  before it expires (default 3). Looks where the candidate's source
+  is known to be down do not count, up to a 14-day age cap.
 - Secrets are never written to the config file. Adapters read them
   from the environment variable named by `password_env` or `token_env`.
 - The local tasks adapter is always on and needs no config. Tasks
@@ -289,7 +304,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-195 tests, all passing. The suite covers dedupe and watermark
+214 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,
