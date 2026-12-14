@@ -1241,6 +1241,7 @@ class LookEngine:
             "blocked_topics": list(report.blocked_topics),
             "capped_by_level": report.capped_by_level,
             "health_notices": [h["text"] for h in report.health_notices],
+            "coverage_notes": list(report.coverage_notes),
             "reminded_ids": list(report.reminded),
             "expired_ids": list(report.expired),
         })

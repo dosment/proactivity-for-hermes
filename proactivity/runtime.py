@@ -636,6 +636,7 @@ class PluginRuntime:
                 "blocked_topics": entry.get("blocked_topics", []),
                 "capped_by_level": int(entry.get("capped_by_level", 0)),
                 "health_notices": entry.get("health_notices", []),
+                "coverage_notes": entry.get("coverage_notes", []),
             }
             timeline.append(item)
             parts = []
@@ -653,6 +654,9 @@ class PluginRuntime:
                 parts.append("source health: " + "; ".join(
                     h.removeprefix("Source health: ")
                     for h in item["health_notices"]))
+            if item["coverage_notes"]:
+                parts.append("coverage note sent for: " + ", ".join(
+                    item["coverage_notes"]))
             counts = []
             if item["dropped"]:
                 counts.append(f"{item['dropped']} dropped")
