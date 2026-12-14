@@ -110,7 +110,8 @@ def register(ctx):
             "slash-approved actions awaiting execution.",
             {"status": {"type": "string",
                         "enum": ["pending", "approved", "running",
-                                 "declined", "done", "failed"]}},
+                                 "declined", "done", "failed",
+                                 "expired"]}},
             [], wrap(runtime.tool_list_pending)),
         _tool(
             "proactivity_resolve_pending",

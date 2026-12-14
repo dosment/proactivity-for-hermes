@@ -50,11 +50,29 @@ from .adapters.tasks_local import parse_due_timestamp
 from .delivery import DeliveryRouter
 from . import health as source_health
 from .gates import (ActionVerdict, Candidate, Judge, PermissionsGate,
-                    VerificationGate, VerifiedCandidate, normalize_category)
+                    VerificationGate, VerifiedCandidate,
+                    check_pending_evidence, normalize_category)
 from .preferences import Preferences
 from .state import StateStore
 
 LOW_LEVEL_CAP = 2
+
+# Pending decision lifecycle (issue #56).
+PENDING_REMIND_AFTER = 24 * 3600.0      # parked at least this long
+PENDING_REMIND_COOLDOWN = 48 * 3600.0   # at most one reminder per 48h
+PENDING_DEADLINE_GRACE = 48 * 3600.0    # expire this long past deadline
+PENDING_TTL = 21 * 86400.0              # expire undated decisions
+PENDING_REVIEW_LIMIT = 25               # evidence fetches per look
+PENDING_MIN_HORIZON_HOURS = 24.0
+
+_EXPIRY_REASONS = {
+    "gone": "its item is gone",
+    "completed": "its item was completed or closed",
+    "evidence_changed": "its item changed; any new decision will come "
+                        "from the updated item",
+    "deadline_passed": "its deadline passed",
+    "ttl": "no reply in 21 days",
+}
 
 LOOKBACK_NOTE = (
     "These are finished conversations, not source items. Read each "
@@ -84,6 +102,25 @@ def _occurrence_start(item: Item, tz=None) -> float:
     if due_ts is not None:
         return due_ts
     return float(item.timestamp)
+
+
+def _deadline_of(items: list[Item], tz=None) -> Optional[float]:
+    """Earliest due/start time among evidence items, if any."""
+    found: list[float] = []
+    for item in items:
+        starts = item.payload.get("starts_at")
+        if starts is not None:
+            try:
+                found.append(float(starts))
+            except (TypeError, ValueError):
+                pass
+            continue
+        due = item.payload.get("due")
+        if due:
+            ts = parse_due_timestamp(due, tz=tz)
+            if ts is not None:
+                found.append(ts)
+    return min(found) if found else None
 
 
 def _has_deadline(cand: Candidate) -> bool:
@@ -130,6 +167,9 @@ class LookReport:
     # Source health lines carried by this look (issue #55):
     # [{"source": str, "type": "notice"|"recovery", "text": str}, ...].
     health_notices: list = field(default_factory=list)
+    # Pending decisions re-surfaced or expired by this look (issue #56).
+    reminded: list = field(default_factory=list)    # pending ids
+    expired: list = field(default_factory=list)     # pending ids
     report_id: str = ""
     text: str = ""                                  # composed message
     # What a cron session must return verbatim as its final response:
@@ -166,6 +206,8 @@ class LookReport:
             "dry_run": self.dry_run,
             "artifacts": self.artifacts,
             "health_notices": self.health_notices,
+            "reminded": self.reminded,
+            "expired": self.expired,
             "text": self.text,
             "final_response": self.final_response,
         }
@@ -362,6 +404,88 @@ class LookEngine:
             except Exception:
                 return None
         return self._tz
+
+    # -- pending decision lifecycle (issue #56) -----------------------------
+
+    def _review_pending(self) -> tuple[list[dict], list[dict]]:
+        """Decide which parked decisions to re-surface or expire.
+
+        Pure planning: nothing is written here. The caller applies the
+        plan only after the look's message is delivered, and never in a
+        dry run (issues #11, #18). Evidence is re-verified first, so a
+        changed fact is expired (and re-briefed by the normal poll as a
+        changed item) rather than re-raised in its old form. A source
+        that cannot be reached never expires anything.
+        """
+        now = time.time()
+        horizon = max(float(self.lookahead_hours.get("morning", 0.0)),
+                      PENDING_MIN_HORIZON_HOURS) * 3600.0
+        reminders: list[dict] = []
+        expiries: list[dict] = []
+        tz = self._display_tz()
+        for entry in self.state.list_pending()[:PENDING_REVIEW_LIMIT]:
+            age = now - float(entry["created_ts"])
+            if not entry.get("evidence"):
+                if age >= PENDING_TTL:
+                    expiries.append({"entry": entry, "reason": "ttl"})
+                continue
+            check = check_pending_evidence(self.adapters, self.state, entry)
+            if check.status == "unavailable":
+                continue
+            if check.status == "no_adapter":
+                if age >= PENDING_TTL:
+                    expiries.append({"entry": entry, "reason": "ttl"})
+                continue
+            if check.status in ("gone", "completed"):
+                expiries.append({"entry": entry, "reason": check.status})
+                continue
+            if check.status == "changed":
+                expiries.append({"entry": entry,
+                                 "reason": "evidence_changed"})
+                continue
+            deadline = _deadline_of(check.items, tz=self._tz)
+            if deadline is None and entry.get("deadline_ts") is not None:
+                deadline = float(entry["deadline_ts"])
+            if deadline is None:
+                if age >= PENDING_TTL:
+                    expiries.append({"entry": entry, "reason": "ttl"})
+                continue
+            if now > deadline + PENDING_DEADLINE_GRACE:
+                expiries.append({"entry": entry,
+                                 "reason": "deadline_passed"})
+                continue
+            last = entry.get("last_reminded_ts")
+            if deadline - now <= horizon and age >= PENDING_REMIND_AFTER \
+                    and (last is None
+                         or now - float(last) >= PENDING_REMIND_COOLDOWN):
+                text = " ".join([
+                    entry["summary"],
+                    str((entry.get("action") or {}).get("description", "")),
+                ])
+                if self.preferences.blocked_by(text) is not None:
+                    continue
+                reminders.append({"entry": entry, "deadline": deadline,
+                                  "when": source_health._when(deadline, tz)})
+        return reminders, expiries
+
+    @staticmethod
+    def _reminder_line(rem: dict) -> str:
+        pid = rem["entry"]["id"]
+        overdue = rem["deadline"] < time.time()
+        due = "was due" if overdue else "due"
+        return (f"Reminder (#{pid}): {rem['entry']['summary']}, still "
+                f"waiting on your decision; {due} {rem['when']} "
+                f"(reply, or /proactivity approve {pid} / decline {pid})")
+
+    @staticmethod
+    def _expiry_line(expiries: list[dict]) -> str:
+        n = len(expiries)
+        noun = "decision" if n == 1 else "decisions"
+        parts = [f"#{e['entry']['id']} {e['entry']['summary']} "
+                 f"({_EXPIRY_REASONS.get(e['reason'], e['reason'])})"
+                 for e in expiries]
+        return (f"{n} earlier {noun} expired unanswered: "
+                + "; ".join(parts) + ".")
 
     # -- brief ----------------------------------------------------------------
 
@@ -711,6 +835,17 @@ class LookEngine:
         # leaves capped candidates' evidence unseen so nothing is lost).
         surviving = passed_now + held_passed
         capped_items: list[Item] = []
+
+        # Issue #56: parked decisions get a lifecycle review on
+        # scheduled looks. Reminders count against the volume cap.
+        reminders: list[dict] = []
+        expiries: list[dict] = []
+        if window not in ("urgent", "lookback"):
+            reminders, expiries = self._review_pending()
+        low_cap = LOW_LEVEL_CAP
+        if self.preferences.level == "low":
+            reminders = reminders[:LOW_LEVEL_CAP]
+            low_cap = LOW_LEVEL_CAP - len(reminders)
         if self.preferences.level == "low":
             permits_preview = PermissionsGate(
                 self.state, self.preferences.permits)
@@ -734,12 +869,12 @@ class LookEngine:
 
             # Python's sort is stable, preserving model order within each tier.
             ranked = sorted(filtered, key=_priority)
-            if len(ranked) > LOW_LEVEL_CAP:
-                overflow = ranked[LOW_LEVEL_CAP:]
+            if len(ranked) > low_cap:
+                overflow = ranked[low_cap:]
                 report.capped_by_level += len(overflow)
                 for vc in overflow:
                     capped_items.extend(vc.candidate.evidence)
-                ranked = ranked[:LOW_LEVEL_CAP]
+                ranked = ranked[:low_cap]
             surviving = ranked
 
         # Persist newly held candidates (never in dry-run). This is
@@ -787,6 +922,8 @@ class LookEngine:
                             summary=cand.summary,
                             action=cand.action,
                             evidence=cand.evidence_refs(),
+                            deadline_ts=_deadline_of(
+                                cand.evidence, tz=self._tz),
                         )
                         decision_pids[idx] = pid
                         newly_created_pids.append(pid)
@@ -882,6 +1019,21 @@ class LookEngine:
                     lines.append(line)
                     report_entries.append({"type": "static", "text": line})
 
+        # Issue #56: reminders for parked decisions (skipping any the
+        # look just re-delivered) and one aggregated expiry line.
+        fresh_pids = {pid for pid in decision_pids.values()
+                      if pid is not None}
+        reminders = [r for r in reminders
+                     if r["entry"]["id"] not in fresh_pids]
+        for rem in reminders:
+            line = self._reminder_line(rem)
+            lines.append(line)
+            report_entries.append({"type": "static", "text": line})
+        if expiries:
+            line = self._expiry_line(expiries)
+            lines.append(line)
+            report_entries.append({"type": "static", "text": line})
+
         # Issue #55: source health lines ride on scheduled looks only.
         # They are operational, so the volume dial's info filter and cap
         # never drop them; quiet hours and pause already returned above.
@@ -918,6 +1070,8 @@ class LookEngine:
 
         report.delivered = delivered_summaries
         report.health_notices = health_lines
+        report.reminded = [r["entry"]["id"] for r in reminders]
+        report.expired = [e["entry"]["id"] for e in expiries]
         report.artifacts = [
             {
                 "summary": verdicts[idx].candidate.summary,
@@ -939,6 +1093,15 @@ class LookEngine:
 
         route = "cron_final_response" \
             if delivery_mode == "final_response" else self.router.route
+        for rem in reminders:
+            self.state.mark_pending_reminded(
+                rem["entry"]["id"], deadline_ts=rem["deadline"])
+        for exp in expiries:
+            if self.state.expire_pending(exp["entry"]["id"], exp["reason"]):
+                self.state.log(
+                    "info", "pending_expired",
+                    f"#{exp['entry']['id']} ({exp['reason']}): "
+                    f"{exp['entry']['summary']}")
         for h in health_lines:
             if h["type"] == "notice":
                 self.state.mark_health_notified(h["source"])
@@ -1018,6 +1181,8 @@ class LookEngine:
             "blocked_topics": list(report.blocked_topics),
             "capped_by_level": report.capped_by_level,
             "health_notices": [h["text"] for h in report.health_notices],
+            "reminded_ids": list(report.reminded),
+            "expired_ids": list(report.expired),
         })
         self.state.log(
             "info", "look_completed",

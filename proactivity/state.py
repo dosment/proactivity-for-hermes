@@ -183,8 +183,30 @@ class StateStore:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.commit()
             self.prune()
+
+    # Columns added after a table first shipped. CREATE TABLE IF NOT
+    # EXISTS never alters a live state.db, so each is added here when
+    # missing. Idempotent.
+    _ADDED_COLUMNS = {
+        "pending_actions": [
+            ("last_reminded_ts", "REAL"),
+            ("remind_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("deadline_ts", "REAL"),
+            ("expired_reason", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    }
+
+    def _migrate(self) -> None:
+        for table, columns in self._ADDED_COLUMNS.items():
+            have = {r["name"] for r in self._conn.execute(
+                f"PRAGMA table_info({table})").fetchall()}
+            for name, decl in columns:
+                if name not in have:
+                    self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def close(self) -> None:
         with self._lock:
@@ -350,14 +372,17 @@ class StateStore:
     # -- pending actions --------------------------------------------------
 
     def add_pending(self, category: str, summary: str, action: dict,
-                    evidence: Optional[list] = None) -> int:
+                    evidence: Optional[list] = None,
+                    deadline_ts: Optional[float] = None) -> int:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO pending_actions"
-                " (created_ts, category, summary, action_json, evidence_json)"
-                " VALUES (?, ?, ?, ?, ?)",
+                " (created_ts, category, summary, action_json, evidence_json,"
+                "  deadline_ts)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
                 (time.time(), category, summary,
-                 json.dumps(action), json.dumps(evidence or [])),
+                 json.dumps(action), json.dumps(evidence or []),
+                 None if deadline_ts is None else float(deadline_ts)),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -398,7 +423,8 @@ class StateStore:
 
     def set_pending_status(self, pending_id: int, status: str) -> None:
         decided = time.time() \
-            if status in ("approved", "declined", "failed") else None
+            if status in ("approved", "declined", "failed", "expired") \
+            else None
         with self._lock:
             self._conn.execute(
                 "UPDATE pending_actions SET status = ?, decided_ts ="
@@ -415,12 +441,40 @@ class StateStore:
         (issue #31): closes both multi-thread and cross-process
         (gateway + CLI) check-then-set races."""
         decided = time.time() \
-            if new_status in ("approved", "declined", "failed") else None
+            if new_status in ("approved", "declined", "failed", "expired") \
+            else None
         with self._lock:
             cur = self._conn.execute(
                 "UPDATE pending_actions SET status = ?, decided_ts ="
                 " COALESCE(?, decided_ts) WHERE id = ? AND status = ?",
                 (new_status, decided, pending_id, expected_status),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def mark_pending_reminded(self, pending_id: int,
+                              deadline_ts: Optional[float] = None,
+                              ts: Optional[float] = None) -> None:
+        """A parked decision was re-surfaced as a reminder (issue #56)."""
+        now = float(ts if ts is not None else time.time())
+        with self._lock:
+            self._conn.execute(
+                "UPDATE pending_actions SET last_reminded_ts = ?,"
+                " remind_count = remind_count + 1,"
+                " deadline_ts = COALESCE(?, deadline_ts) WHERE id = ?",
+                (now, deadline_ts, pending_id),
+            )
+            self._conn.commit()
+
+    def expire_pending(self, pending_id: int, reason: str) -> bool:
+        """Atomically move an undecided row to 'expired' (issue #56).
+        Returns False if the user decided it in the meantime."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE pending_actions SET status = 'expired',"
+                " decided_ts = ?, expired_reason = ?"
+                " WHERE id = ? AND status = 'pending'",
+                (time.time(), str(reason), pending_id),
             )
             self._conn.commit()
             return cur.rowcount == 1
