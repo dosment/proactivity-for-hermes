@@ -48,6 +48,9 @@ class LookReport:
     delivery_failed: bool = False
     dry_run: bool = False
     text: str = ""                                  # composed message
+    # What a cron session must return verbatim as its final response:
+    # the composed message, or [SILENT] when there is nothing to send.
+    final_response: str = "[SILENT]"
 
     def to_dict(self) -> dict:
         return {
@@ -64,6 +67,7 @@ class LookReport:
             "delivery_failed": self.delivery_failed,
             "dry_run": self.dry_run,
             "text": self.text,
+            "final_response": self.final_response,
         }
 
 
@@ -134,7 +138,8 @@ class LookEngine:
     def _finish(self, window: str, items: list[Item],
                 watermarks: dict[str, float], candidates: list[Candidate],
                 judge: Optional[Judge] = None,
-                executor: Optional[Callable] = None) -> LookReport:
+                executor: Optional[Callable] = None,
+                delivery_mode: str = "router") -> LookReport:
         report = LookReport(window=window, items_briefed=len(items),
                             candidates=len(candidates),
                             dry_run=self.router.dry_run)
@@ -178,7 +183,19 @@ class LookEngine:
         if lines:
             header = f"Proactivity {window} look:"
             report.text = "\n".join([header] + [f"- {l}" for l in lines])
-            if self.router.deliver(report.text):
+            if delivery_mode == "final_response" and not self.router.dry_run:
+                # Scheduled look: ctx.post_message has no conversation to
+                # post into from a cron run, so the cron session returns
+                # this text as its final response and Hermes delivers it
+                # to the job's target. Record it as delivered on that
+                # basis; the alternative silently loses the message.
+                report.final_response = report.text
+                for verdict in verdicts:
+                    self.state.record_delivered(
+                        verdict.candidate.kind, verdict.candidate.summary,
+                        "cron_final_response",
+                        verdict.candidate.evidence_refs())
+            elif self.router.deliver(report.text):
                 route = self.router.route
                 for verdict in verdicts:
                     self.state.record_delivered(
@@ -226,10 +243,11 @@ class LookEngine:
                             judge=judge, executor=executor)
 
     def submit_candidates(self, window: str, candidate_dicts: list[dict],
-                          judge: Optional[Judge] = None) -> LookReport:
+                          judge: Optional[Judge] = None,
+                          delivery_mode: str = "router") -> LookReport:
         items, watermarks = self._brief_cache.pop(window, ([], {}))
         items_by_key = {i.dedupe_key: i for i in items}
         candidates = [Candidate.from_dict(c, items_by_key)
                       for c in candidate_dicts]
         return self._finish(window, items, watermarks, candidates,
-                            judge=judge)
+                            judge=judge, delivery_mode=delivery_mode)

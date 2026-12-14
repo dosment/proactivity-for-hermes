@@ -74,8 +74,12 @@ directory to override defaults:
 }
 ```
 
-- `delivery_route`: `chat` (the conversation you talk to Hermes in),
-  `channel` (a named gateway channel), or `both`.
+- `delivery_route`: `chat` (the cron job's default target: the origin
+  chat on messaging platforms, local output files on CLI), `channel`
+  (the named gateway channel in `delivery_channel`, set as the cron
+  job's deliver target, for example `telegram` or
+  `discord:#channel`), or `both` (scheduled looks use the job
+  default; one cron job carries one target).
 - `dry_run`: when true, looks produce their full report but deliver
   nothing. Use it to inspect behavior safely on a live install.
 - Secrets are never written to the config file. Adapters read them

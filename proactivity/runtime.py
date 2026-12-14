@@ -93,7 +93,9 @@ class PluginRuntime:
         candidates = params.get("candidates", [])
         if isinstance(candidates, str):
             candidates = json.loads(candidates)
-        report = self.engine.submit_candidates(window, candidates)
+        report = self.engine.submit_candidates(
+            window, candidates,
+            delivery_mode=str(params.get("delivery_mode", "router")))
         return _json(report.to_dict())
 
     def tool_list_pending(self, params: dict) -> str:
@@ -190,6 +192,9 @@ class PluginRuntime:
         """Queue the finished session for its quiet look-back."""
         session_id = str(kwargs.get("session_id")
                          or f"session-{int(time.time())}")
+        if session_id.startswith("cron_") or \
+                str(kwargs.get("platform", "")) == "cron":
+            return  # a scheduled look is not a conversation to review
         context = {}
         for key in ("platform", "user_id", "chat_id", "transcript_path"):
             if key in kwargs:

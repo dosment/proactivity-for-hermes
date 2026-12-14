@@ -63,7 +63,9 @@ def register(ctx):
             "and returns a report. Candidates follow the schema in "
             "the proactivity skill.",
             {"window": {"type": "string"},
-             "candidates": {"type": "array", "items": {"type": "object"}}},
+             "candidates": {"type": "array", "items": {"type": "object"}},
+             "delivery_mode": {"type": "string",
+                               "enum": ["router", "final_response"]}},
             ["window", "candidates"], wrap(runtime.tool_submit_candidates)),
         _tool(
             "proactivity_list_pending",

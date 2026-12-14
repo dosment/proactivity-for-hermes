@@ -2,9 +2,15 @@
 
 A transport is any callable taking (text, channel) and raising on
 failure. The Hermes-backed transport uses ctx.post_message captured at
-plugin registration. Channel delivery passes the configured channel
-name as a keyword when the runtime accepts it and falls back to a plain
-post otherwise; see DECISIONS.md for the assumption behind that.
+plugin registration. Per the Hermes plugin docs (checked 2026-12-14),
+post_message(text) takes no channel argument, posts only into the
+conversation bound to the calling code, and never raises: a refused
+post returns a handle with ok=False (for example no_conversation in a
+cron run). The transport therefore checks the handle and raises on
+refusal, so a lost message is never recorded as delivered. Scheduled
+looks do not use this path at all; they return their text as the cron
+job's final response (see triggers.py and look.py). Channel delivery
+for scheduled looks is the cron job's deliver target.
 
 Delivery gets exactly one retry. After that the message is not recorded
 as delivered and waits for the next look, per the design's failure
@@ -33,12 +39,14 @@ def hermes_transport(ctx) -> Transport:
     """Build a transport on top of the Hermes plugin context."""
     def send(text: str, channel: Optional[str] = None) -> None:
         if channel:
-            try:
-                ctx.post_message(text, channel=channel)
-                return
-            except TypeError:
-                pass  # runtime does not accept a channel kwarg; post plainly
-        ctx.post_message(text)
+            raise RuntimeError(
+                "ctx.post_message cannot target a channel; scheduled "
+                "looks deliver to a channel through the cron job's "
+                "deliver target instead")
+        handle = ctx.post_message(text)
+        if handle is not None and getattr(handle, "ok", True) is False:
+            raise RuntimeError(
+                f"post_message refused: {getattr(handle, 'error', 'unknown')}")
     return send
 
 
