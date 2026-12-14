@@ -57,7 +57,19 @@ class HintTests(unittest.TestCase):
             "id": 7, "refs": [{"source": "hubspot", "source_id": "h1"}],
             "summary": "HubSpot task due today: send Portal access form "
                        "to Northwind West"}])
-        # Slack items have no title, so nothing to match against.
+        # Title-less Slack text echoing a HubSpot delivery is hinted.
+        self.assertEqual(items[0]["possibly_already_delivered_as"], 7)
+        # ...but not against a delivery from the same source, and not
+        # when the overlap is thin.
+        items = [slack_msg().to_dict()]
+        dedupe.duplicate_hints(items, delivered=[{
+            "id": 8, "refs": [{"source": "slack", "source_id": "C1:0.5"}],
+            "summary": "Portal access form for Northwind West"}])
+        self.assertNotIn("possibly_already_delivered_as", items[0])
+        items = [slack_msg("Northwind West lunch is at noon").to_dict()]
+        dedupe.duplicate_hints(items, delivered=[{
+            "id": 9, "refs": [{"source": "hubspot", "source_id": "h1"}],
+            "summary": "Send Portal access form to Northwind West"}])
         self.assertNotIn("possibly_already_delivered_as", items[0])
         items = [hub_task(sid="h9").to_dict()]
         dedupe.duplicate_hints(items, delivered=[{
@@ -131,6 +143,35 @@ class MergeTests(unittest.TestCase):
         report = self.fx.engine.run_look("morning", judge=judge)
         self.assertEqual(len(report.delivered), 2)
         self.assertEqual(report.merged, [])
+
+    def test_distinct_actions_are_not_merged(self):
+        def judge(brief):
+            by_src = {i["source"]: Item.from_dict(i) for i in brief["items"]}
+            s = "Portal access form for Northwind West is due"
+            return [
+                Candidate(kind="decision", summary=s,
+                          evidence=[by_src["hubspot"]],
+                          action={"category": "update_task",
+                                  "description": "mark done"}),
+                Candidate(kind="decision", summary=s,
+                          evidence=[by_src["slack"]],
+                          action={"category": "draft_reply",
+                                  "description": "reply in thread"}),
+            ]
+        report = self.fx.engine.run_look("morning", judge=judge)
+        self.assertEqual(report.merged, [])
+
+    def test_dry_run_logs_no_merge(self):
+        self.fx.router.dry_run = True
+        report = self.fx.engine.run_look("morning", judge=twin_judge())
+        self.assertEqual(len(report.merged), 1)
+        events = [r["event"] for r in self.fx.state.run_log()]
+        self.assertNotIn("candidates_merged", events)
+
+    def test_similarity_uses_stems(self):
+        self.assertEqual(dedupe.summary_similarity(
+            "Ticket updates for Northwind", "Ticket updated for Northwind"),
+            1.0)
 
     def test_merge_visible_in_activity_log(self):
         from proactivity.config import Config
