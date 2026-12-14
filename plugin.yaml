@@ -17,6 +17,7 @@ provides_tools:
   - proactivity_activity_log
   - proactivity_feedback
   - proactivity_lookback_due
+  - proactivity_urgent_fingerprint
   - proactivity_upsert_task
 provides_hooks:
   - on_session_start
