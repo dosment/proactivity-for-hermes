@@ -54,6 +54,40 @@ class AdapterCoverageTests(unittest.TestCase):
         a.coverage(live=True)
         self.assertEqual(len(a.calls), 1)
 
+    def test_transient_failure_retries_scope_failure_latches(self):
+        import time as _t
+        a = slack({"C1": "x"}, fail=True)
+        a.coverage(live=True)
+        self.assertFalse(a._names_failed)
+        self.assertGreater(a._names_retry_at, _t.time())
+        a._names_retry_at = 0.0
+        a._request = lambda m, p: {"ok": True, "channel": {"name": "x"}}
+        self.assertIn("#x", a.coverage(live=True)["sees"])
+
+        def no_scope(method, params):
+            return {"ok": False, "error": "missing_scope"}
+        b = slack({"C1": "x"})
+        b._request = no_scope
+        b.coverage(live=True)
+        self.assertTrue(b._names_failed)
+
+    def test_coverage_only_look_shows_in_log(self):
+        import json as _j
+        import tempfile as _tf
+        from pathlib import Path as _P
+        from proactivity.config import Config
+        from proactivity.runtime import PluginRuntime
+        with _tf.TemporaryDirectory() as tmp:
+            rt = PluginRuntime(ctx=None, config=Config(data_dir=_P(tmp)))
+            try:
+                rt.state.record_look_history("r1", "morning", {
+                    "delivered": [], "coverage_notes": ["slack"]})
+                text = _j.loads(rt.tool_activity_log(
+                    {"period": "today"}))["summary_text"]
+                self.assertIn("coverage note sent for: slack", text)
+            finally:
+                rt.close()
+
     def test_slack_bot_dms_wording(self):
         cov = slack({"C1": "x"}, include_bot_dms=True).coverage()
         self.assertIn("plus DMs with the bot", cov["sees"])
