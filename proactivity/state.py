@@ -154,6 +154,19 @@ CREATE TABLE IF NOT EXISTS source_health (
     last_notified_ts REAL,
     notified_outage_start_ts REAL
 );
+CREATE TABLE IF NOT EXISTS preference_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    operation TEXT NOT NULL,
+    value TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    status TEXT NOT NULL,
+    signal TEXT NOT NULL DEFAULT '',
+    previous TEXT NOT NULL DEFAULT '',
+    reinforced_ts REAL,
+    cooldown_until REAL,
+    updated_ts REAL
+);
 CREATE TABLE IF NOT EXISTS coverage_announced (
     source TEXT PRIMARY KEY,
     announced_ts REAL NOT NULL
@@ -195,6 +208,14 @@ class StateStore:
     # EXISTS never alters a live state.db, so each is added here when
     # missing. Idempotent.
     _ADDED_COLUMNS = {
+        # Issue #54: tag delivered items so feedback can be grouped.
+        "delivered": [
+            ("source", "TEXT NOT NULL DEFAULT ''"),
+            ("topic", "TEXT NOT NULL DEFAULT ''"),
+        ],
+        "delivered_feedback": [
+            ("source", "TEXT NOT NULL DEFAULT ''"),
+        ],
         "pending_actions": [
             ("last_reminded_ts", "REAL"),
             ("remind_count", "INTEGER NOT NULL DEFAULT 0"),
@@ -345,13 +366,18 @@ class StateStore:
     # -- delivered log ----------------------------------------------------
 
     def record_delivered(self, kind: str, summary: str, route: str,
-                         refs: Optional[list] = None) -> int:
+                         refs: Optional[list] = None, topic: str = "",
+                         source: str = "") -> int:
+        if not source:
+            source = ",".join(sorted({
+                str(r.get("source")) for r in refs or []
+                if isinstance(r, dict) and r.get("source")}))
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO delivered (ts, kind, summary, route, refs)"
-                " VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO delivered (ts, kind, summary, route, refs,"
+                " topic, source) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (time.time(), kind, summary, route,
-                 json.dumps(refs or [])),
+                 json.dumps(refs or []), topic or "", source),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -756,15 +782,17 @@ class StateStore:
     def record_feedback(self, delivered_id: int, feedback: str,
                         topic: str = "", summary: str = "",
                         kind: str = "",
-                        refs: Optional[list] = None) -> int:
+                        refs: Optional[list] = None,
+                        source: str = "") -> int:
         now = time.time()
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO delivered_feedback"
-                " (delivered_id, ts, feedback, topic, summary, kind, refs_json)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                " (delivered_id, ts, feedback, topic, summary, kind, refs_json,"
+                "  source)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (int(delivered_id), now, feedback, topic, summary, kind,
-                 json.dumps(refs or [])),
+                 json.dumps(refs or []), source),
             )
             if feedback == "handled":
                 for ref in refs or []:
@@ -986,3 +1014,110 @@ class StateStore:
                 (source, time.time()),
             )
             self._conn.commit()
+
+    # -- feedback patterns and preference changes (issue #54) ---------------
+
+    def feedback_patterns(self, days: float = 30.0,
+                          since_ts: Optional[float] = None
+                          ) -> list[dict[str, Any]]:
+        """Feedback counts per topic over the window, computed in code
+        so a pattern is judged from data. Only real signals are counted
+        (not_useful, handled, useful, never); Hermes has no read
+        receipts, so there is no "ignored" signal."""
+        cutoff = since_ts if since_ts is not None \
+            else time.time() - days * 86400.0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT topic, source, feedback, delivered_id"
+                " FROM delivered_feedback WHERE ts >= ? AND topic != ''"
+                " ORDER BY ts",
+                (float(cutoff),),
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            entry = out.setdefault(r["topic"], {
+                "topic": r["topic"], "sources": [], "not_useful": 0,
+                "handled": 0, "useful": 0, "never": 0,
+                "delivered_ids": []})
+            fb = r["feedback"]
+            if fb in ("not_useful", "handled", "useful", "never"):
+                entry[fb] += 1
+            for src in str(r["source"] or "").split(","):
+                if src and src not in entry["sources"]:
+                    entry["sources"].append(src)
+            if r["delivered_id"] not in entry["delivered_ids"]:
+                entry["delivered_ids"].append(r["delivered_id"])
+        return sorted(out.values(),
+                      key=lambda e: (-e["not_useful"], e["topic"]))
+
+    def add_preference_change(self, operation: str, value: str,
+                              origin: str, status: str,
+                              signal: str = "", previous: str = "",
+                              cooldown_until: Optional[float] = None
+                              ) -> int:
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO preference_changes (ts, operation, value,"
+                " origin, status, signal, previous, reinforced_ts,"
+                " cooldown_until, updated_ts)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (now, operation, value, origin, status, signal, previous,
+                 now, cooldown_until, now),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_preference_changes(self, status: Optional[str] = None,
+                                since_ts: float = 0.0
+                                ) -> list[dict[str, Any]]:
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM preference_changes WHERE updated_ts >= ?"
+                    " ORDER BY id", (float(since_ts),)).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM preference_changes WHERE status = ?"
+                    " AND updated_ts >= ? ORDER BY id",
+                    (status, float(since_ts))).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_preference_change(self, change_id: int
+                              ) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM preference_changes WHERE id = ?",
+                (int(change_id),)).fetchone()
+            return None if row is None else dict(row)
+
+    def set_preference_change_status(self, change_id: int, status: str,
+                                     cooldown_until: Optional[float] = None
+                                     ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE preference_changes SET status = ?,"
+                " cooldown_until = COALESCE(?, cooldown_until),"
+                " updated_ts = ? WHERE id = ?",
+                (status, cooldown_until, time.time(), int(change_id)))
+            self._conn.commit()
+
+    def reinforce_preference_change(self, change_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE preference_changes SET reinforced_ts = ?"
+                " WHERE id = ?", (time.time(), int(change_id)))
+            self._conn.commit()
+
+    def preference_change_blocked(self, operation: str, value: str,
+                                  now: Optional[float] = None) -> bool:
+        """True when this exact change is active, or was undone or
+        declined and is still inside its cooldown."""
+        now = now if now is not None else time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM preference_changes WHERE operation = ?"
+                " AND lower(value) = lower(?) AND (status = 'active'"
+                "  OR (cooldown_until IS NOT NULL AND cooldown_until > ?))",
+                (operation, value, now)).fetchone()
+            return row is not None
