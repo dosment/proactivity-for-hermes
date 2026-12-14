@@ -1,0 +1,229 @@
+"""Issue #56: parked decisions re-surface, expire, and never rot."""
+
+import json
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from proactivity.adapters.base import Item
+from proactivity.state import StateStore
+from tests.fakes import EngineFixture, FakeAdapter
+
+
+def event(source_id="e1", starts_in=12 * 3600, status="open", title="Call"):
+    return Item(source="fake", source_id=source_id, timestamp=2000.0,
+                kind="task",
+                payload={"title": title, "status": status,
+                         "starts_at": time.time() + starts_in})
+
+
+class PendingLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.fx = EngineFixture()
+        self.fx.state.set_watermark("fake", 1e12)  # nothing new to poll
+        self.adapter = self.fx.adapters["fake"]
+
+    def tearDown(self):
+        self.fx.cleanup()
+
+    def _park(self, item, age_hours=30, summary="Confirm the call"):
+        self.adapter.set_item(item)
+        self.fx.state.mark_seen(item)
+        pid = self.fx.state.add_pending(
+            "send_message", summary,
+            {"category": "send_message", "description": "Reply yes"},
+            evidence=[{"source": "fake", "source_id": item.source_id}])
+        self.fx.state._conn.execute(
+            "UPDATE pending_actions SET created_ts = ? WHERE id = ?",
+            (time.time() - age_hours * 3600, pid))
+        return pid
+
+    def _sent(self):
+        return [t for t, _c in self.fx.transport.sent]
+
+    def test_approaching_deadline_resurfaces_once_per_cooldown(self):
+        pid = self._park(event())
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.reminded, [pid])
+        self.assertIn(f"Reminder (#{pid}): Confirm the call",
+                      self._sent()[-1])
+        # Inside the 48h cooldown: quiet.
+        report = self.fx.engine.run_look("afternoon")
+        self.assertEqual(report.reminded, [])
+        self.assertEqual(len(self._sent()), 1)
+        row = self.fx.state.get_pending(pid)
+        self.assertEqual(row["remind_count"], 1)
+        self.assertIsNotNone(row["deadline_ts"])
+        # Past the cooldown it may re-surface again.
+        self.fx.state._conn.execute(
+            "UPDATE pending_actions SET last_reminded_ts = ?",
+            (time.time() - 49 * 3600,))
+        report = self.fx.engine.run_look("evening")
+        self.assertEqual(report.reminded, [pid])
+
+    def test_fresh_or_far_decisions_are_not_reminded(self):
+        self._park(event("e1"), age_hours=2)                 # too new
+        self._park(event("e2", starts_in=10 * 86400))        # too far
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.reminded, [])
+        self.assertEqual(self.fx.transport.sent, [])
+
+    def test_stale_deadline_expires_and_is_logged(self):
+        pid = self._park(event(starts_in=-3 * 86400))
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.expired, [pid])
+        self.assertEqual(self.fx.state.get_pending(pid)["status"], "expired")
+        self.assertEqual(self.fx.state.get_pending(pid)["expired_reason"],
+                         "deadline_passed")
+        events = [r["event"] for r in self.fx.state.run_log()]
+        self.assertIn("pending_expired", events)
+        self.assertIn("1 earlier decision expired unanswered",
+                      self._sent()[-1])
+        history = self.fx.state.list_look_history()
+        self.assertEqual(history[-1]["expired_ids"], [pid])
+
+    def test_gone_and_completed_expire(self):
+        gone = self._park(event("e1"))
+        done = self._park(event("e2"))
+        self.adapter.remove("e1")
+        finished = event("e2", status="done")
+        self.adapter.set_item(finished)
+        self.fx.state.mark_seen(finished)  # content change already seen
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(sorted(report.expired), sorted([gone, done]))
+        self.assertEqual(self.fx.state.get_pending(gone)["expired_reason"],
+                         "gone")
+        self.assertEqual(self.fx.state.get_pending(done)["expired_reason"],
+                         "completed")
+
+    def test_expiries_aggregate_into_one_line(self):
+        for sid in ("e1", "e2", "e3"):
+            self._park(event(sid, starts_in=-5 * 86400))
+        self.fx.engine.run_look("morning")
+        text = self._sent()[-1]
+        self.assertIn("3 earlier decisions expired unanswered", text)
+        self.assertEqual(text.count("expired unanswered"), 1)
+        self.assertEqual(len(text.strip().splitlines()), 2)  # header + 1
+
+    def test_changed_evidence_is_not_reraised_verbatim(self):
+        pid = self._park(event(title="Call at 3pm"))
+        moved = event(title="Call moved to 5pm")
+        self.adapter.set_item(moved)
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.reminded, [])
+        self.assertEqual(report.expired, [pid])
+        self.assertEqual(self.fx.state.get_pending(pid)["expired_reason"],
+                         "evidence_changed")
+        self.assertNotIn("Reminder", self._sent()[-1])
+
+    def test_unreachable_source_never_expires(self):
+        pid = self._park(event(starts_in=-5 * 86400))
+        self.adapter.available = False
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.expired, [])
+        self.assertEqual(self.fx.state.get_pending(pid)["status"], "pending")
+
+    def test_evidence_free_decisions_expire_after_ttl(self):
+        pid = self.fx.state.add_pending(
+            "save_memory", "Remember the gate code",
+            {"category": "save_memory", "description": "save it"})
+        self.fx.engine.run_look("morning")
+        self.assertEqual(self.fx.state.get_pending(pid)["status"], "pending")
+        self.fx.state._conn.execute(
+            "UPDATE pending_actions SET created_ts = ?",
+            (time.time() - 22 * 86400,))
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.expired, [pid])
+
+    def test_dry_run_and_failed_delivery_change_nothing(self):
+        fx = EngineFixture(dry_run=True)
+        try:
+            fx.state.set_watermark("fake", 1e12)
+            item = event(starts_in=-5 * 86400)
+            fx.adapters["fake"].set_item(item)
+            pid = fx.state.add_pending(
+                "x", "Old", {"category": "x"},
+                evidence=[{"source": "fake", "source_id": "e1"}])
+            report = fx.engine.run_look("morning")
+            self.assertEqual(report.expired, [pid])
+            self.assertEqual(fx.state.get_pending(pid)["status"], "pending")
+        finally:
+            fx.cleanup()
+        pid = self._park(event())
+        self.fx.router.deliver = lambda text: False
+        report = self.fx.engine.run_look("morning")
+        self.assertTrue(report.delivery_failed)
+        self.assertIsNone(self.fx.state.get_pending(pid)["last_reminded_ts"])
+
+    def test_urgent_and_lookback_skip_the_review(self):
+        self._park(event(starts_in=-5 * 86400))
+        for window in ("urgent", "lookback"):
+            report = self.fx.engine.run_look(window)
+            self.assertEqual(report.expired, [])
+
+    def test_low_level_reminders_count_against_cap(self):
+        self.fx.preferences.level = "low"
+        for sid in ("e1", "e2", "e3"):
+            self._park(event(sid))
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(len(report.reminded), 2)
+
+    def test_reminder_lines_survive_finalize(self):
+        pid = self._park(event())
+        brief = self.fx.engine.collect_brief("morning")
+        report = self.fx.engine.submit_candidates(
+            "morning", [], brief_id=brief["brief_id"],
+            delivery_mode="final_response")
+        self.assertIn(f"Reminder (#{pid})", report.final_response)
+        out = self.fx.engine.finalize_report(report.report_id)
+        self.assertIn(f"Reminder (#{pid})", out["final_response"])
+
+
+class PendingMigrationTests(unittest.TestCase):
+    def test_old_state_db_gains_lifecycle_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            conn = sqlite3.connect(str(db))
+            conn.execute("""CREATE TABLE pending_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_ts REAL NOT NULL, category TEXT NOT NULL,
+                summary TEXT NOT NULL, action_json TEXT NOT NULL,
+                evidence_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'pending', decided_ts REAL)""")
+            conn.execute(
+                "INSERT INTO pending_actions (created_ts, category, summary,"
+                " action_json) VALUES (1, 'x', 'old row', '{}')")
+            conn.commit()
+            conn.close()
+            for _ in range(2):  # idempotent
+                store = StateStore(db)
+                row = store.get_pending(1)
+                self.assertEqual(row["remind_count"], 0)
+                self.assertIsNone(row["last_reminded_ts"])
+                store.close()
+            store = StateStore(db)
+            self.assertTrue(store.expire_pending(1, "ttl"))
+            self.assertEqual(store.get_pending(1)["status"], "expired")
+            store.close()
+
+
+class PendingListTests(unittest.TestCase):
+    def test_list_shows_age_and_deadline(self):
+        from proactivity.config import Config
+        from proactivity.runtime import PluginRuntime
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = PluginRuntime(ctx=None, config=Config(data_dir=Path(tmp)))
+            try:
+                rt.state.add_pending("x", "Do it", {"category": "x"},
+                                     deadline_ts=time.time() + 3600)
+                rows = json.loads(rt.tool_list_pending({}))["pending"]
+                self.assertEqual(rows[0]["age"], "0h")
+                self.assertTrue(rows[0]["deadline"].endswith("UTC"))
+            finally:
+                rt.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

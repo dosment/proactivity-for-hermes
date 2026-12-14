@@ -166,6 +166,68 @@ class GateOutcome:
     changed: list = field(default_factory=list)
 
 
+DONE_STATUSES = frozenset(
+    {"done", "completed", "complete", "cancelled", "canceled", "closed",
+     "resolved"})
+
+
+@dataclass
+class PendingEvidenceCheck:
+    """Outcome of re-checking a parked action's evidence (issues #20,
+    #56). status is one of:
+
+      ok           every evidence item still exists, unchanged
+      changed      an item exists but its content moved since parking
+      completed    an item exists but is now done/closed/cancelled
+      gone         an item no longer exists
+      unavailable  a source could not be reached (transient; never
+                   grounds for expiring anything)
+      no_adapter   the source is not configured any more
+    """
+    status: str
+    detail: str = ""
+    items: list = field(default_factory=list)
+
+
+def check_pending_evidence(adapters: dict, state,
+                           entry: dict) -> PendingEvidenceCheck:
+    items: list[Item] = []
+    changed_detail = ""
+    completed_detail = ""
+    for ref in entry.get("evidence", []):
+        source = ref.get("source")
+        source_id = ref.get("source_id")
+        adapter = adapters.get(source)
+        if adapter is None:
+            return PendingEvidenceCheck(
+                "no_adapter", f"no adapter for source {source!r}", items)
+        try:
+            current = adapter.fetch(source_id)
+        except Exception as exc:
+            return PendingEvidenceCheck(
+                "unavailable",
+                f"evidence {source}:{source_id} could not be "
+                f"re-checked: {exc}", items)
+        if current is None:
+            return PendingEvidenceCheck(
+                "gone", f"evidence {source}:{source_id} is gone", items)
+        items.append(current)
+        status = str(current.payload.get("status") or "").strip().lower()
+        if status in DONE_STATUSES and not completed_detail:
+            completed_detail = (f"evidence {source}:{source_id} is "
+                                f"{status}")
+        seen_hash = state.get_seen_hash(f"{source}:{source_id}")
+        if seen_hash is not None and current.content_hash() != seen_hash \
+                and not changed_detail:
+            changed_detail = (f"evidence {source}:{source_id} changed "
+                              "since the action was parked")
+    if changed_detail:
+        return PendingEvidenceCheck("changed", changed_detail, items)
+    if completed_detail:
+        return PendingEvidenceCheck("completed", completed_detail, items)
+    return PendingEvidenceCheck("ok", "", items)
+
+
 class VerificationGate:
     def __init__(self, adapters: dict[str, SourceAdapter]):
         self.adapters = adapters

@@ -78,6 +78,17 @@ each look (what matters, what to prepare, what to leave alone).
   information. Permitted actions are handed back to the agent session
   to run and confirm; the plugin never reports work done that it did
   not see confirmed.
+- **Decisions do not rot.** Each scheduled look reviews undecided
+  decisions after re-checking their evidence. One whose deadline is
+  inside the look-ahead horizon (at least 24 hours), parked for over
+  24 hours, is re-surfaced as `Reminder (#<id>): ...`, at most once per
+  48 hours (reminders count toward the `low` volume cap). A decision
+  expires when its item is gone, completed, or changed (the changed
+  item is re-briefed through the normal poll, so nothing is re-raised
+  in its old form), 48 hours after its deadline, or after 21 days with
+  no deadline. Expiries are announced in one aggregated line per look
+  and logged; an unreachable source never expires anything.
+  `/proactivity pending` shows each decision's age and deadline.
 
 ## Install
 
@@ -304,7 +315,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-209 tests, all passing. The suite covers dedupe and watermark
+223 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,
