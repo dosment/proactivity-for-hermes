@@ -331,6 +331,10 @@ class CalendarAdapter(SourceAdapter):
         self._request = settings.get("_request")
         self._fetch_cache: Optional[tuple[float, list]] = None
 
+    def coverage(self, live: bool = False):
+        return {"sees": "the one configured CalDAV calendar",
+                "cannot_see": "other calendars on the same account"}
+
     def _effective_tz(self) -> tzinfo:
         if self._tz is not None:
             return self._tz

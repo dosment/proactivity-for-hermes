@@ -154,6 +154,10 @@ CREATE TABLE IF NOT EXISTS source_health (
     last_notified_ts REAL,
     notified_outage_start_ts REAL
 );
+CREATE TABLE IF NOT EXISTS coverage_announced (
+    source TEXT PRIMARY KEY,
+    announced_ts REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS slack_active_threads (
     channel_id TEXT NOT NULL,
     thread_ts TEXT NOT NULL,
@@ -956,5 +960,22 @@ class StateStore:
                 "UPDATE source_health SET notified_outage_start_ts = NULL,"
                 " last_notified_ts = NULL WHERE source = ?",
                 (source,),
+            )
+            self._conn.commit()
+
+    # -- one-time coverage notes (issue #60) ---------------------------------
+
+    def announced_coverage(self) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source FROM coverage_announced").fetchall()
+            return {r["source"] for r in rows}
+
+    def mark_coverage_announced(self, source: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO coverage_announced (source, announced_ts)"
+                " VALUES (?, ?) ON CONFLICT(source) DO NOTHING",
+                (source, time.time()),
             )
             self._conn.commit()

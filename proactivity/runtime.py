@@ -275,6 +275,7 @@ class PluginRuntime:
             "pending_actions": len(pending),
             "held_candidates": len(self.state.list_held()),
             "source_health": self._source_health_status(),
+            "coverage": self._coverage_status(),
             "urgent_enabled": urgent_enabled,
             "urgent_coverage": urgent_coverage,
             "cron": self.cron_lines,
@@ -293,6 +294,18 @@ class PluginRuntime:
             return None
         return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime(
             "%Y-%m-%d %H:%M UTC")
+
+    def _coverage_status(self) -> dict:
+        """What each source can and cannot see (issue #60)."""
+        out: dict[str, dict] = {}
+        for name, adapter in self.adapters.items():
+            try:
+                cov = adapter.coverage(live=True)
+            except Exception:
+                cov = None
+            if cov:
+                out[name] = cov
+        return out
 
     def _source_health_status(self) -> dict:
         """Per-source health for status (issue #55): ok / failing /
