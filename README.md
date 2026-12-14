@@ -53,6 +53,16 @@ each look (what matters, what to prepare, what to leave alone).
   after `held_max_attempts` tries (default 3). A candidate whose
   citations do not resolve to briefed items is rejected outright.
   Nothing source-backed is delivered unverified.
+- **Cross-source duplicates.** The same event seen in two sources (a
+  HubSpot task and the Slack thread discussing it) is delivered once.
+  The brief marks likely pairs with `possible_duplicate_of` (same
+  specific title, or one item's title inside the other's text, within
+  48 hours) and items that echo something delivered in the last 48
+  hours with `possibly_already_delivered_as`; the skill merges them
+  into one candidate citing both sources. As a backstop, surviving
+  candidates from different sources with near-identical summaries are
+  merged in code (the actionable or better-evidenced one wins and
+  takes the other's evidence), logged, and shown in `/proactivity log`.
 - **Coverage you can see.** `/proactivity status` has a `coverage`
   entry per source saying what it sees and cannot see (Slack: the
   watched channels by name, and that DMs, uninvited channels and
@@ -329,7 +339,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-235 tests, all passing. The suite covers dedupe and watermark
+244 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,

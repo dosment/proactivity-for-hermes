@@ -77,6 +77,15 @@ The submit report is not just a receipt:
 - **Recent feedback (`brief["recent_feedback"]`):** Respect recent
   `not_useful` and `handled` reactions; avoid raising similar low-value
   items again.
+- **Cross-source duplicates:** an item carrying `possible_duplicate_of`
+  probably describes the same event as the listed items from another
+  source (a HubSpot task and the Slack thread about it). Merge them into
+  ONE candidate whose `evidence` cites all of them, so a later "handled"
+  covers every source. An item carrying `possibly_already_delivered_as`
+  looks like something delivered in the last 48 hours: skip it unless
+  it adds something new, and then say what changed. The plugin also
+  merges near-identical candidates from different sources in code, but
+  do not rely on it.
 - Respect `never_about` absolutely. The plugin also enforces it in
   code, but do not propose those candidates in the first place.
 - Respect `level` (`low`, `normal`, `high`), `quiet_hours`, and
