@@ -93,6 +93,10 @@ class EmailAdapter(SourceAdapter):
         # Test seam: a factory returning an IMAP connection object.
         self._connect_factory = settings.get("_connect_factory")
 
+    def coverage(self, live: bool = False):
+        return {"sees": f"the {self.folder} folder of {self.username}",
+                "cannot_see": "other folders and other mailboxes"}
+
     def _connect(self):
         if self._connect_factory is not None:
             conn = self._connect_factory()

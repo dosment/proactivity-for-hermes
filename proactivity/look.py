@@ -167,6 +167,8 @@ class LookReport:
     # Source health lines carried by this look (issue #55):
     # [{"source": str, "type": "notice"|"recovery", "text": str}, ...].
     health_notices: list = field(default_factory=list)
+    # Sources whose one-time coverage note this look carried (#60).
+    coverage_notes: list = field(default_factory=list)
     # Pending decisions re-surfaced or expired by this look (issue #56).
     reminded: list = field(default_factory=list)    # pending ids
     expired: list = field(default_factory=list)     # pending ids
@@ -206,6 +208,7 @@ class LookReport:
             "dry_run": self.dry_run,
             "artifacts": self.artifacts,
             "health_notices": self.health_notices,
+            "coverage_notes": self.coverage_notes,
             "reminded": self.reminded,
             "expired": self.expired,
             "text": self.text,
@@ -392,6 +395,29 @@ class LookEngine:
                     "text": source_health.recovery_line(
                         name, row, tz=self._display_tz()),
                 })
+        return out
+
+    def _coverage_lines(self) -> list[dict]:
+        """One-time notes saying what each newly added source can and
+        cannot see (issue #60). Keyed by source name, so editing a
+        source's scope does not re-announce it. The always-on local
+        tasks list needs no note."""
+        announced = self.state.announced_coverage()
+        out: list[dict] = []
+        for name, adapter in self.adapters.items():
+            if name == "tasks" or name in announced:
+                continue
+            try:
+                cov = adapter.coverage(live=True)
+            except Exception:
+                cov = None
+            if not cov:
+                continue
+            text = (f"Coverage: {source_health.display_name(name)} sees "
+                    f"{cov['sees']}.")
+            if cov.get("cannot_see"):
+                text += f" It cannot see {cov['cannot_see']}."
+            out.append({"source": name, "text": text})
         return out
 
     def _display_tz(self):
@@ -1037,8 +1063,14 @@ class LookEngine:
         # Issue #55: source health lines ride on scheduled looks only.
         # They are operational, so the volume dial's info filter and cap
         # never drop them; quiet hours and pause already returned above.
+        # Issue #60: one-time coverage notes follow the same rules.
         health_lines: list[dict] = []
+        coverage_lines: list[dict] = []
         if window not in ("urgent", "lookback"):
+            coverage_lines = self._coverage_lines()
+            for c in coverage_lines:
+                lines.append(c["text"])
+                report_entries.append({"type": "static", "text": c["text"]})
             health_lines = self._health_lines()
             for h in health_lines:
                 lines.append(h["text"])
@@ -1070,6 +1102,7 @@ class LookEngine:
 
         report.delivered = delivered_summaries
         report.health_notices = health_lines
+        report.coverage_notes = [c["source"] for c in coverage_lines]
         report.reminded = [r["entry"]["id"] for r in reminders]
         report.expired = [e["entry"]["id"] for e in expiries]
         report.artifacts = [
@@ -1093,6 +1126,8 @@ class LookEngine:
 
         route = "cron_final_response" \
             if delivery_mode == "final_response" else self.router.route
+        for c in coverage_lines:
+            self.state.mark_coverage_announced(c["source"])
         for rem in reminders:
             self.state.mark_pending_reminded(
                 rem["entry"]["id"], deadline_ts=rem["deadline"])

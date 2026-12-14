@@ -85,6 +85,11 @@ class TasksAdapter(SourceAdapter):
         self.path = Path(path)
         self.tz = tz
 
+    def coverage(self, live: bool = False):
+        return {"sees": "the plugin's own task list (tasks.json)",
+                "cannot_see": "tasks kept in other apps unless they are "
+                              "configured as a source"}
+
     # -- store helpers ------------------------------------------------------
 
     def _read(self) -> tuple[list[dict], float]:

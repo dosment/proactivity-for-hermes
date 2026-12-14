@@ -53,6 +53,13 @@ each look (what matters, what to prepare, what to leave alone).
   after `held_max_attempts` tries (default 3). A candidate whose
   citations do not resolve to briefed items is rejected outright.
   Nothing source-backed is delivered unverified.
+- **Coverage you can see.** `/proactivity status` has a `coverage`
+  entry per source saying what it sees and cannot see (Slack: the
+  watched channels by name, and that DMs, uninvited channels and
+  outside @mentions are invisible; HubSpot: objects and owner filter;
+  MCP/tool sources: the server and list tool). The first scheduled
+  look after a source is added carries a one-time `Coverage:` line
+  for it (sent on its own if the look is otherwise silent).
 - **Source health.** A broken source is not mistaken for a quiet one.
   Each scheduled look records whether every source polled, with a
   sanitized error class (`auth`, `rate_limit`, `network`, `other`; raw
@@ -261,9 +268,16 @@ directory to override defaults:
   walks active thread replies (`include_threads: true`), optionally
   discovers bot DMs (`include_bot_dms: false`), and filters bot/join
   noise. Required bot scopes: `channels:history`, `groups:history`
-  (private channels), optional `im:history` and `users:read`. Note: a
-  bot token sees only channels the bot is in and DMs with the bot, not
-  personal coworker DMs.
+  (private channels), optional `im:history` and `users:read`, plus
+  optional `channels:read` / `groups:read` so status and the coverage
+  note can show channel names instead of IDs.
+
+  **What a bot token cannot see:** your DMs with coworkers, channels
+  (public or private) the bot has not been invited to, and @mentions
+  of you anywhere outside the watched channels. "Be proactive about
+  Slack" means "about these channels". Status prints this boundary
+  per source, and the first scheduled look after a source is added
+  carries a one-time `Coverage:` note saying the same.
 - **Native HubSpot (`adapters.hubspot`, service key):** Uses a HubSpot
   Private App access token from `HUBSPOT_ACCESS_TOKEN` (`token_env`).
   Watches `objects` (`["deals", "tasks"]`, optional `"tickets"`),
@@ -315,7 +329,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-223 tests, all passing. The suite covers dedupe and watermark
+235 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,

@@ -90,8 +90,51 @@ class SlackAdapter(SourceAdapter):
         # Test seam: callable(api_method, params_dict) -> parsed JSON dict.
         self._request = settings.get("_request")
         self._user_cache: dict[str, str] = {}
+        self._channel_names: dict[str, str] = {}
+        self._names_failed = False
         self._bot_user_id: Optional[str] = None
         self._auth_checked = False
+
+    def _channel_label(self, channel_id: str) -> str:
+        return f"#{self._channel_names[channel_id]}" \
+            if self._channel_names.get(channel_id) else channel_id
+
+    def _resolve_channel_names(self) -> None:
+        """Best-effort conversations.info lookups (needs channels:read /
+        groups:read). Cached; the first failure stops further lookups
+        so status never stalls on an unreachable Slack (issue #60)."""
+        if self._names_failed:
+            return
+        for cid in self.channels:
+            if cid in self._channel_names:
+                continue
+            try:
+                data = self._api("conversations.info", {"channel": cid})
+            except Exception:
+                self._names_failed = True
+                return
+            name = (data.get("channel") or {}).get("name")
+            self._channel_names[cid] = str(name) if name else ""
+
+    def coverage(self, live: bool = False) -> Optional[dict]:
+        if live:
+            self._resolve_channel_names()
+        labels = [self._channel_label(c) for c in self.channels]
+        n = len(labels)
+        if n:
+            sees = (f"{n} channel{'s' if n != 1 else ''} the bot is in: "
+                    + ", ".join(labels))
+        else:
+            sees = "no channels (none configured)"
+        if self.include_bot_dms:
+            sees += ", plus DMs with the bot"
+        dms = "coworker DMs" if self.include_bot_dms else "DMs"
+        return {
+            "sees": sees,
+            "cannot_see": (f"{dms}, channels the bot has not been invited "
+                           "to (including private ones), and @mentions of "
+                           "you outside the watched channels"),
+        }
 
     def estimated_calls_per_look(self) -> str:
         n = max(1, len(self.channels))
