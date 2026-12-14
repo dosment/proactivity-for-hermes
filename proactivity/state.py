@@ -362,6 +362,13 @@ class StateStore:
                 "SELECT * FROM delivered ORDER BY id").fetchall()
             return [dict(r) for r in rows]
 
+    def delivered_since(self, since_ts: float) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM delivered WHERE ts >= ? ORDER BY id",
+                (float(since_ts),)).fetchall()
+            return [dict(r) for r in rows]
+
     def get_delivered(self, delivered_id: int) -> Optional[dict[str, Any]]:
         with self._lock:
             row = self._conn.execute(

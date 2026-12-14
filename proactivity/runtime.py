@@ -635,6 +635,10 @@ class PluginRuntime:
                 "held": int(entry.get("held", 0)),
                 "blocked_topics": entry.get("blocked_topics", []),
                 "capped_by_level": int(entry.get("capped_by_level", 0)),
+                "merged": entry.get("merged", []),
+                "reminded_ids": entry.get("reminded_ids", []),
+                "expired_ids": entry.get("expired_ids", []),
+                "health_notices": entry.get("health_notices", []),
             }
             timeline.append(item)
             parts = []
@@ -648,6 +652,20 @@ class PluginRuntime:
                 parts.append("decisions: " + "; ".join(
                     f"#{d['id']} {d['summary']} ({d['status']})"
                     for d in dec_items))
+            if item["merged"]:
+                parts.append("merged duplicates: " + "; ".join(
+                    f"{m['dropped']!r} into {m['kept']!r} "
+                    f"({' + '.join(m['sources'])})"
+                    for m in item["merged"]))
+            if item["reminded_ids"]:
+                parts.append("reminded: " + ", ".join(
+                    f"#{pid}" for pid in item["reminded_ids"]))
+            if item["expired_ids"]:
+                parts.append("expired unanswered: " + ", ".join(
+                    f"#{pid}" for pid in item["expired_ids"]))
+            if item["health_notices"]:
+                parts.append("source health: " + "; ".join(
+                    item["health_notices"]))
             counts = []
             if item["dropped"]:
                 counts.append(f"{item['dropped']} dropped")
