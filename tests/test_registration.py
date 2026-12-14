@@ -81,6 +81,7 @@ class RegistrationTests(unittest.TestCase):
                 "proactivity_status",
                 "proactivity_collect_brief",
                 "proactivity_submit_candidates",
+                "proactivity_finalize_report",
                 "proactivity_list_pending",
                 "proactivity_resolve_pending",
                 "proactivity_update_preferences",
@@ -109,6 +110,11 @@ class RegistrationTests(unittest.TestCase):
 
             # Session end hook queues a look-back without raising.
             ctx.hooks["on_session_end"](session_id="s-9", platform="cli")
+
+            # Invoke registered unload callbacks so the SQLite connection
+            # closes cleanly without leaking a ResourceWarning.
+            for cb in ctx.unload_callbacks:
+                cb()
 
 
 if __name__ == "__main__":

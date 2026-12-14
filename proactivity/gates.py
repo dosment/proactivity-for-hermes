@@ -273,6 +273,9 @@ class ActionVerdict:
     verdict: str            # execute | park
     reason: str
     pending_id: Optional[int] = None
+    # Preserved from VerifiedCandidate so delivery labels unverified
+    # look-back notes as conversation notes (issue #28).
+    verified: bool = True
 
 
 class PermissionsGate:
@@ -329,7 +332,8 @@ class PermissionsGate:
                 executor(vc.candidate)
             verdicts.append(ActionVerdict(
                 candidate=vc.candidate, verdict=verdict,
-                reason=reason, pending_id=pending_id))
+                reason=reason, pending_id=pending_id,
+                verified=vc.verified))
         return verdicts
 
     def _persist_pending(self, candidate: Candidate) -> int:

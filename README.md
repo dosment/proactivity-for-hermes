@@ -20,7 +20,11 @@ each look (what matters, what to prepare, what to leave alone).
   loops, promises, things worth watching. Look-back candidates cite
   the conversation they came from; they are notes about what was
   said, and are the one kind of candidate that is not source-verified
-  (a conversation is not a source that can be re-polled).
+  (a conversation is not a source that can be re-polled), and are
+  explicitly labelled `From our conversation (unverified):` in delivered
+  messages. A lightweight cron monitor script in
+  `<HERMES_HOME>/scripts/` skips idle 15-minute sweep ticks without
+  waking an LLM session.
 - **Check against now.** Every source-backed candidate is re-verified
   against its source at delivery time. Changed facts are rebuilt once
   (in a scheduled look, the session resubmits them once from the fresh
@@ -59,6 +63,11 @@ Data directory: the profile-scoped directory Hermes exposes to
 plugins (`<HERMES_HOME>/plugin-data/proactivity`) by default, or
 `$PROACTIVITY_DATA_DIR` when set. It holds `config.json`,
 `PROACTIVITY.md`, `state.db`, and `tasks.json`.
+
+The plugin also writes a small look-back monitor script to
+`<HERMES_HOME>/scripts/proactivity-lookback-monitor.py`. If you
+disable or uninstall the plugin, remove that file (and any remaining
+`proactivity-*` cron jobs) to clean up completely.
 
 A malformed `config.json` never stops the plugin loading: the bad
 value falls back to its default and the problem shows up as
@@ -139,7 +148,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-135 tests, all passing. The suite covers dedupe and watermark
+144 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume, all three adapters (with
 fakes for IMAP and CalDAV), delivery routing and retry, a
 registration smoke test against a fake Hermes context, and a

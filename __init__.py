@@ -92,6 +92,14 @@ def register(ctx):
                                "enum": ["router", "final_response"]}},
             ["window", "candidates"], wrap(runtime.tool_submit_candidates)),
         _tool(
+            "proactivity_finalize_report",
+            "Build the truthful final_response for a scheduled look "
+            "after running its execute_actions and calling "
+            "proactivity_resolve_pending (done or failed) for each id. "
+            "Returns the final_response text to return verbatim.",
+            {"report_id": {"type": "string"}},
+            ["report_id"], wrap(runtime.tool_finalize_report)),
+        _tool(
             "proactivity_list_pending",
             "List actions parked by the permissions gate that are "
             "waiting for the user's decision.",
@@ -100,12 +108,13 @@ def register(ctx):
             "proactivity_resolve_pending",
             "Record the user's decision on a pending action: approve "
             "(re-verifies the evidence, returns the action payload "
-            "for you to execute, then call again with done), decline, "
-            "or done. Transitions are strict: approve and decline only "
-            "from pending, done only from approved.",
+            "for you to execute, then call again with done or failed), "
+            "decline, done, or failed. Transitions are strict and "
+            "atomic: approve and decline only from pending, done and "
+            "failed only from approved.",
             {"id": {"type": "integer"},
              "decision": {"type": "string",
-                          "enum": ["approve", "decline", "done"]}},
+                          "enum": ["approve", "decline", "done", "failed"]}},
             ["id", "decision"], wrap(runtime.tool_resolve_pending)),
         _tool(
             "proactivity_update_preferences",
