@@ -6,14 +6,25 @@ rebuilt once from fresh data by the judge, or dropped. A candidate whose
 evidence vanished is dropped. A candidate whose source cannot be reached
 is held for the next look, never delivered unverified.
 
+Evidence is strict (issue #5): a citation that does not resolve to a
+briefed item rejects the candidate outright instead of being silently
+dropped, and a non-look-back candidate with no evidence at all is
+rejected. Look-back candidates are the one exception: a conversation is
+not an adapter item, so they cite their session id instead and pass
+flagged as unverified. The docs say so; they are never presented as
+source-verified.
+
 Permissions gate: a proposed action executes only when its category is
-on the user's permit list AND is not a consequential category.
-Consequential categories are never executed by a look, permit list or
-not; they are parked as pending actions and delivered as decisions.
+in the fixed vocabulary, is on the user's permit list, and is not a
+consequential category. Consequential categories are never executed by
+a look, permit list or not; they are parked as pending actions and
+delivered as decisions. Categories are normalized before comparison
+(issue #13), and unknown categories park rather than run.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -31,6 +42,33 @@ CONSEQUENTIAL_CATEGORIES = frozenset({
     "irreversible",
 })
 
+# The fixed action category vocabulary, published in SKILL.md. A
+# category outside this set is model invention (for example labelling a
+# send as "email") and parks for a decision instead of running.
+KNOWN_CATEGORIES = CONSEQUENTIAL_CATEGORIES | frozenset({
+    "file_write",
+    "calendar_hold",
+    "create_task",
+    "update_task",
+    "draft_reply",
+    "reminder",
+    "note",
+})
+
+# Backstop for mislabelled categories: a benign category whose own
+# description talks about sending, deleting, paying, and similar parks
+# too. Deliberately verb-based so "draft an email" does not trip it.
+_CONSEQUENTIAL_WORDS = re.compile(
+    r"\b(send|sending|delete|deleting|purchase|purchasing|buy|buying|"
+    r"pay|paying|charge|charging|sign up|signing up|publish|publishing)\b",
+    re.IGNORECASE)
+
+
+def normalize_category(raw) -> str:
+    """Canonical form for category comparison: lowercase, with runs of
+    spaces and hyphens folded to single underscores."""
+    return re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
+
 
 @dataclass
 class Candidate:
@@ -39,6 +77,12 @@ class Candidate:
     evidence: list = field(default_factory=list)   # list[Item]
     action: Optional[dict] = None   # {"category": str, ...payload}
     detail: str = ""
+    # Look-back candidates cite the finished session instead of
+    # adapter evidence; they pass the gate flagged unverified.
+    session_id: Optional[str] = None
+    # Evidence refs from the model that did not resolve to briefed
+    # items. Any entry here rejects the candidate (issue #5).
+    unresolved_evidence: list = field(default_factory=list)
 
     def evidence_refs(self) -> list[dict]:
         return [{"source": i.source, "source_id": i.source_id}
@@ -46,18 +90,38 @@ class Candidate:
 
     @classmethod
     def from_dict(cls, data: dict, items_by_key: dict) -> "Candidate":
+        if not isinstance(data, dict):
+            raise ValueError("candidate must be a JSON object")
+        kind = data.get("kind")
+        summary = data.get("summary")
+        if not kind or not summary:
+            raise ValueError("candidate needs both kind and summary")
         evidence = []
-        for ref in data.get("evidence", []):
+        unresolved = []
+        for ref in data.get("evidence") or []:
+            if not isinstance(ref, dict) \
+                    or "source" not in ref or "source_id" not in ref:
+                raise ValueError(
+                    "evidence entries need source and source_id")
             key = f"{ref['source']}:{ref['source_id']}"
             item = items_by_key.get(key)
-            if item is not None:
+            if item is None:
+                unresolved.append({"source": ref["source"],
+                                   "source_id": ref["source_id"]})
+            else:
                 evidence.append(item)
+        action = data.get("action")
+        if action is not None and not isinstance(action, dict):
+            raise ValueError("candidate action must be a JSON object")
+        session_id = data.get("session_id")
         return cls(
-            kind=data["kind"],
-            summary=data["summary"],
+            kind=str(kind),
+            summary=str(summary),
             evidence=evidence,
-            action=data.get("action"),
-            detail=data.get("detail", ""),
+            action=action,
+            detail=str(data.get("detail", "")),
+            session_id=str(session_id) if session_id else None,
+            unresolved_evidence=unresolved,
         )
 
     def to_dict(self) -> dict:
@@ -67,11 +131,13 @@ class Candidate:
             "evidence": self.evidence_refs(),
             "action": self.action,
             "detail": self.detail,
+            "session_id": self.session_id,
         }
 
 
-# A judge inspects a brief context and returns candidates. The model is
-# the usual judge; tests inject fakes. Rebuild calls pass fresh_items.
+# A judge inspects a brief context and returns candidates (Candidate
+# objects or plain dicts). The model is the usual judge; tests inject
+# fakes. Rebuild calls pass fresh_items.
 Judge = Callable[[dict], Optional[list]]
 
 
@@ -79,6 +145,9 @@ Judge = Callable[[dict], Optional[list]]
 class VerifiedCandidate:
     candidate: Candidate
     rebuilt: bool = False
+    # False only for look-back candidates, which rest on a session
+    # transcript rather than a re-polled source item.
+    verified: bool = True
 
 
 @dataclass
@@ -86,6 +155,13 @@ class GateOutcome:
     passed: list = field(default_factory=list)    # list[VerifiedCandidate]
     dropped: list = field(default_factory=list)   # list[Candidate]
     held: list = field(default_factory=list)      # list[Candidate]
+    # Candidates refused on evidence grounds (issue #5): unresolvable
+    # citations, or no evidence where evidence is required.
+    rejected: list = field(default_factory=list)   # list[Candidate]
+    # (candidate, fresh_items) whose evidence changed while no judge
+    # was available to rebuild: the caller surfaces them so the agent
+    # session can resubmit once with the fresh facts (issue #6).
+    changed: list = field(default_factory=list)
 
 
 class VerificationGate:
@@ -95,8 +171,22 @@ class VerificationGate:
     def check(self, candidates: list[Candidate],
               judge: Optional[Judge] = None,
               context: Optional[dict] = None) -> GateOutcome:
+        context = context or {}
+        window = context.get("window")
+        lookback_ids = context.get("lookback_ids") or set()
         outcome = GateOutcome()
         for candidate in candidates:
+            if candidate.unresolved_evidence:
+                outcome.rejected.append(candidate)
+                continue
+            if not candidate.evidence:
+                if window == "lookback" and candidate.session_id \
+                        and candidate.session_id in lookback_ids:
+                    outcome.passed.append(
+                        VerifiedCandidate(candidate, verified=False))
+                else:
+                    outcome.rejected.append(candidate)
+                continue
             status, fresh = self._verify_evidence(candidate)
             if status == "held":
                 outcome.held.append(candidate)
@@ -106,16 +196,19 @@ class VerificationGate:
                 outcome.dropped.append(candidate)
             elif status == "changed":
                 rebuilt = self._rebuild(candidate, fresh, judge, context)
-                if rebuilt is None:
-                    outcome.dropped.append(candidate)
-                else:
+                if rebuilt is not None:
                     outcome.passed.append(
                         VerifiedCandidate(rebuilt, rebuilt=True))
+                elif judge is None:
+                    outcome.changed.append((candidate, fresh))
+                else:
+                    outcome.dropped.append(candidate)
         return outcome
 
     def _verify_evidence(self, candidate: Candidate):
         """Returns (status, fresh_items). Status is one of fresh,
-        changed, gone, held."""
+        changed, gone, held. Any adapter failure, not just
+        SourceUnavailable, holds the candidate (issue #9)."""
         fresh: list[Item] = []
         changed = False
         for item in candidate.evidence:
@@ -124,7 +217,7 @@ class VerificationGate:
                 return "held", fresh
             try:
                 current = adapter.fetch(item.source_id)
-            except SourceUnavailable:
+            except Exception:
                 return "held", fresh
             if current is None:
                 return "gone", fresh
@@ -148,7 +241,22 @@ class VerificationGate:
             return None
         if not results:
             return None
-        return results[0]
+        first = results[0]
+        if isinstance(first, Candidate):
+            rebuilt = first
+        elif isinstance(first, dict):
+            # Judges return dicts on the code path too; convert against
+            # the fresh items instead of crashing downstream (issue #6).
+            try:
+                rebuilt = Candidate.from_dict(
+                    first, {i.dedupe_key: i for i in fresh})
+            except ValueError:
+                return None
+        else:
+            return None
+        if rebuilt.unresolved_evidence:
+            return None
+        return rebuilt
 
 
 @dataclass
@@ -163,38 +271,46 @@ class PermissionsGate:
     """Decides whether a candidate's action may run now or must park.
 
     Execution itself belongs to the agent (it owns the tools); this gate
-    only renders the verdict and records parked actions in the state
-    store. Callers pass an executor callback for the code-driven path.
+    only renders the verdict and, when asked to persist, records parked
+    actions in the state store. Callers pass an executor callback for
+    the code-driven path.
     """
 
     def __init__(self, state, permits: set):
         self.state = state
-        self.permits = set(permits)
+        self.permits = {normalize_category(p) for p in permits}
 
     def classify(self, candidate: Candidate) -> tuple[str, str]:
         if not candidate.action:
             return "execute", "no action proposed"
-        category = str(candidate.action.get("category", ""))
+        category = normalize_category(candidate.action.get("category", ""))
         if category in CONSEQUENTIAL_CATEGORIES:
             return "park", f"category '{category}' is consequential"
+        if category not in KNOWN_CATEGORIES:
+            return "park", f"category '{category}' is not in the known vocabulary"
         if category not in self.permits:
             return "park", f"category '{category}' is not on the permit list"
+        description = str(candidate.action.get("description", ""))
+        if _CONSEQUENTIAL_WORDS.search(description):
+            return "park", ("the action description suggests a "
+                            "consequential action despite its category")
         return "execute", f"category '{category}' is permitted"
 
     def apply(self, verified: list[VerifiedCandidate],
-              executor: Optional[Callable[[Candidate], None]] = None
+              executor: Optional[Callable[[Candidate], None]] = None,
+              persist: bool = True
               ) -> list[ActionVerdict]:
+        """Render verdicts. With persist=False nothing is written and
+        no executor runs: the caller persists parked actions and hands
+        permitted ones back only once delivery is assured, so a failed
+        delivery can neither duplicate a decision nor lose track of an
+        execution (issues #4 and #18)."""
         verdicts: list[ActionVerdict] = []
         for vc in verified:
             verdict, reason = self.classify(vc.candidate)
             pending_id = None
-            if verdict == "park" and vc.candidate.action:
-                pending_id = self.state.add_pending(
-                    category=str(vc.candidate.action.get("category", "")),
-                    summary=vc.candidate.summary,
-                    action=vc.candidate.action,
-                    evidence=vc.candidate.evidence_refs(),
-                )
+            if verdict == "park" and vc.candidate.action and persist:
+                pending_id = self._persist_pending(vc.candidate)
             elif verdict == "execute" and executor is not None \
                     and vc.candidate.action:
                 executor(vc.candidate)
@@ -202,3 +318,17 @@ class PermissionsGate:
                 candidate=vc.candidate, verdict=verdict,
                 reason=reason, pending_id=pending_id))
         return verdicts
+
+    def _persist_pending(self, candidate: Candidate) -> int:
+        category = normalize_category(
+            candidate.action.get("category", "")) if candidate.action else ""
+        existing = self.state.find_pending(
+            category, candidate.summary, candidate.action or {})
+        if existing is not None:
+            return int(existing["id"])
+        return self.state.add_pending(
+            category=category,
+            summary=candidate.summary,
+            action=candidate.action,
+            evidence=candidate.evidence_refs(),
+        )
