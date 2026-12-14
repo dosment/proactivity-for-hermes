@@ -70,7 +70,12 @@ class PluginRuntime:
     # -- lifecycle -----------------------------------------------------------
 
     def start(self) -> None:
-        """Register cron triggers. Called once from register(ctx)."""
+        """Baseline sources at first start and register cron triggers.
+        Called once from register(ctx)."""
+        now = time.time()
+        for name in self.adapters:
+            if self.state.get_watermark(name) is None:
+                self.state.set_watermark(name, now)
         if self.ctx is not None:
             self.cron_backend, self.cron_lines = register_triggers(
                 self.ctx, self.config, self.state)

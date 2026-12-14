@@ -1905,5 +1905,54 @@ class AtomicPendingResolutionTests(unittest.TestCase):
                 s2.close()
 
 
+# ================================================================
+# Live-pass findings (real Hermes v1.0.4 scratch install)
+# ================================================================
+
+class LivePassFindingsTests(unittest.TestCase):
+    def test_differs_matches_real_hermes_list_shape_without_spurious_updates(self):
+        # Live Hermes cronjob_manage(action="list") returns truncated
+        # prompt_preview (100 chars + "...") instead of full prompt, and
+        # defaults deliver to "local"/"origin" when created without one.
+        from proactivity.triggers import DispatchCronBackend, LOOKBACK_MONITOR_SCRIPT
+        cfg = Config(data_dir=Path("/tmp/unused"))
+        jobs = desired_jobs(cfg, monitor_script=LOOKBACK_MONITOR_SCRIPT)
+        for job in jobs:
+            hermes_listed = {
+                "job_id": "abc123",
+                "name": job["name"],
+                "schedule": job["schedule"],
+                "prompt_preview": job["prompt"][:100] + "...",
+                "deliver": "local",
+                "monitor_script": job.get("monitor"),
+            }
+            self.assertFalse(DispatchCronBackend._differs(hermes_listed, job))
+            hermes_listed["deliver"] = "origin"
+            self.assertFalse(DispatchCronBackend._differs(hermes_listed, job))
+            # Switching back from an explicit channel to chat must diff
+            # and clear the explicit channel on update.
+            hermes_listed["deliver"] = "telegram"
+            self.assertTrue(DispatchCronBackend._differs(hermes_listed, job))
+            upd_args = DispatchCronBackend._job_args("update", job, hermes_listed)
+            self.assertEqual(upd_args["deliver"], "origin")
+
+    def test_start_baselines_sources_so_new_tasks_before_first_look_survive(self):
+        # Fresh install: tasks upserted after start() must be captured by
+        # the very first collect_brief instead of swallowed by a lazy baseline.
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = PluginRuntime(ctx=None, config=Config(data_dir=Path(tmp)))
+            try:
+                rt.start()
+                self.assertIsNotNone(rt.state.get_watermark("tasks"))
+                time.sleep(0.01)
+                rt.tool_upsert_task(
+                    {"id": "t-first", "title": "First live task", "status": "open"})
+                brief = json.loads(rt.tool_collect_brief({"window": "morning"}))
+                ids = [i["source_id"] for i in brief["items"]]
+                self.assertEqual(ids, ["t-first"])
+            finally:
+                rt.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,21 +8,22 @@ down here.
 ## 1. Cron registration mechanism
 
 The design names this as a build-time open question. Checked against
-the Hermes docs on 2026-12-14: the model-facing tool is named
-`cronjob_manage` (create, list, update, pause, resume, run, remove),
-and `ctx.dispatch_tool(name, args)` is documented for dispatching
-tools from commands. Whether dispatch works from `register()` at load
-time, with no parent session, is still not documented.
+the Hermes docs on 2026-12-14 and **confirmed in a live pass against
+Hermes `v1.0.4` (`3158e0779a`)**: built-in `cronjob_manage` is already
+registered before `PluginManager.discover_and_load()` runs, so
+`ctx.dispatch_tool("cronjob_manage", ...)` succeeds directly from
+`register(ctx)` at load time with no parent session and writes all four
+jobs into `<HERMES_HOME>/cron/jobs.json`.
 
 Implementation: registration sits behind a `CronBackend` interface in
 `proactivity/triggers.py`. `DispatchCronBackend` (preferred) calls
 `ctx.dispatch_tool("cronjob_manage", ...)` (falling back to the older
 `cronjob` name) to list existing jobs and reconcile them: create the
 missing ones (the three looks plus a 15 minute look-back sweep),
-update ones whose schedule, prompt, or deliver target drifted from
-config, and remove stale proactivity jobs. If the list cannot be
-read, it creates nothing, because creating blind is how duplicate
-jobs happen (issue #8).
+update ones whose schedule, prompt, deliver target, or monitor script
+drifted from config, and remove stale proactivity jobs. If the list
+cannot be read, it creates nothing, because creating blind is how
+duplicate jobs happen (issue #8).
 If dispatch raises, `ManifestCronBackend` writes the same job
 definitions to `cron-jobs.json` in the data directory and the status
 tool reports the fallback, so scheduled looks are never silently
@@ -74,10 +75,13 @@ use.
 
 ## 4. Skill registration signature
 
-`ctx.register_skill(name, path)` is called with the path to the
-bundled `skills/proactivity/SKILL.md`. Registration is wrapped so a
-signature mismatch on another Hermes version logs to the run log
-instead of breaking the plugin; the tools and hooks still load.
+`ctx.register_skill("proactivity", str(skill_path()), description=...)`
+is called with the path to the bundled `skills/proactivity/SKILL.md`.
+Confirmed in the live pass against Hermes `v1.0.4`: Hermes exposes the
+skill as `proactivity:proactivity` in `skills_list()` with the declared
+description, and `skill_view("proactivity:proactivity")` returns the
+full playbook. A `TypeError` fallback without `description` is kept for
+older Hermes builds.
 
 ## 5. Plugin data directory
 
@@ -261,3 +265,34 @@ edges; all five are addressed here:
   performs a conditional SQLite `UPDATE ... WHERE id = ? AND status = ?`
   and checks `rowcount == 1`, closing both multi-thread and
   cross-process (gateway + CLI) approval races.
+
+## 12. Live pass on scratch Hermes install, 2026-12-14 (`v1.0.4` / `3158e0779a`)
+
+Loaded the plugin through Hermes's real `PluginManager.discover_and_load()`
+against an isolated scratch `HERMES_HOME` and exercised all seven stages
+end to end (plugin load & `cronjob_manage` dispatch from `register()`,
+`skills_list`/`skill_view("proactivity:proactivity")`, `/proactivity`
+command with `args_hint`, full scheduled look + `proactivity_finalize_report`
++ atomic pending resolution, `on_session_start`/`on_session_end` hooks +
+`cron.monitor.check_monitor` suppression/wakeup + unverified look-back
+delivery, restart cron reconciliation, and `PluginManager.unload()`).
+
+The live pass caught and fixed two real host-only bugs that mocks did
+not reveal:
+
+- **Spurious cron updates on every restart (`proactivity/triggers.py`).**
+  Live `cronjob_manage(action="list")` returns a 100-char
+  `prompt_preview` instead of the full `prompt`, and defaults `deliver`
+  to `"local"` (or `"origin"`) when created without one.
+  `DispatchCronBackend._differs` now compares `prompt_preview` when
+  `prompt` is absent and treats `"local"` / `"origin"` / `None` as
+  equivalent for the default `chat` route (while clearing explicit
+  channel targets with `deliver="origin"` when switching back to `chat`).
+  Restart reconciliation now reports all four jobs `present` with zero
+  spurious updates.
+- **Lazy baseline swallowing tasks added before the first look (`proactivity/runtime.py`).**
+  `PluginRuntime.start()` previously left source watermarks unset until
+  the first `_poll_new()`, which swallowed items added after install
+  (such as tasks created via `proactivity_upsert_task` before the first
+  scheduled look). `start()` now baselines every adapter with no
+  watermark at `time.time()` on first start, matching the README.
