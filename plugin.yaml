@@ -13,8 +13,8 @@ provides_tools:
   - proactivity_list_pending
   - proactivity_resolve_pending
   - proactivity_update_preferences
+  - proactivity_lookback_due
+  - proactivity_upsert_task
 provides_hooks:
   - on_session_start
   - on_session_end
-provides_commands:
-  - proactivity

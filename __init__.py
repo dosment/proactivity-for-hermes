@@ -3,11 +3,29 @@
 Wires the proactivity package into Hermes through register(ctx):
 tools for the look cycle, session hooks for the quiet look-back, the
 /proactivity slash command, and the bundled proactivity skill.
+
+Hermes loads directory plugins as the package hermes_plugins.<slug>
+with the plugin directory as the package location, and does not add
+the plugin directory to sys.path (issue #17). Imports here are
+therefore relative; the absolute fallback only serves tooling that
+executes this file with the repo root already on sys.path.
 """
 
-from proactivity.runtime import PluginRuntime, skill_path
+try:
+    from .proactivity.runtime import PluginRuntime, skill_path
+except ImportError:  # executed as a top-level module (tests, tooling)
+    from proactivity.runtime import PluginRuntime, skill_path
 
-_runtime = None
+SKILL_DESCRIPTION = (
+    "Judgment playbook for proactivity looks: how to judge a brief, "
+    "the candidate schema, the action category vocabulary, and the "
+    "permissions rules."
+)
+
+COMMAND_ARGS_HINT = (
+    "[status|pending|never <topic>|tell <topic>|permit <category>|"
+    "unpermit <category>|pause <YYYY-MM-DD>|resume]"
+)
 
 
 def _tool(name, description, properties, required, handler):
@@ -28,9 +46,7 @@ def _tool(name, description, properties, required, handler):
 
 
 def register(ctx):
-    global _runtime
     runtime = PluginRuntime(ctx)
-    _runtime = runtime
 
     def wrap(fn):
         def handler(params, **kwargs):
@@ -52,7 +68,7 @@ def register(ctx):
             "Collect the brief for a proactivity look: new or changed "
             "items from all sources since the last look, plus the "
             "user's preferences. Windows: morning, afternoon, evening, "
-            "lookback.",
+            "lookback. Returns a brief_id to pass back on submit.",
             {"window": {"type": "string"}},
             ["window"], wrap(runtime.tool_collect_brief)),
         _tool(
@@ -64,6 +80,7 @@ def register(ctx):
             "the proactivity skill.",
             {"window": {"type": "string"},
              "candidates": {"type": "array", "items": {"type": "object"}},
+             "brief_id": {"type": "string"},
              "delivery_mode": {"type": "string",
                                "enum": ["router", "final_response"]}},
             ["window", "candidates"], wrap(runtime.tool_submit_candidates)),
@@ -75,8 +92,10 @@ def register(ctx):
         _tool(
             "proactivity_resolve_pending",
             "Record the user's decision on a pending action: approve "
-            "(returns the action payload for you to execute, then call "
-            "again with done), decline, or done.",
+            "(re-verifies the evidence, returns the action payload "
+            "for you to execute, then call again with done), decline, "
+            "or done. Transitions are strict: approve and decline only "
+            "from pending, done only from approved.",
             {"id": {"type": "integer"},
              "decision": {"type": "string",
                           "enum": ["approve", "decline", "done"]}},
@@ -85,10 +104,27 @@ def register(ctx):
             "proactivity_update_preferences",
             "Update PROACTIVITY.md from conversation. Actions: "
             "add_tell, add_never, add_permit, remove_permit, "
-            "pause_until (value is an ISO date), resume.",
+            "add_window, remove_window, pause_until (value is an ISO "
+            "date), resume.",
             {"action": {"type": "string"},
              "value": {"type": "string"}},
             ["action"], wrap(runtime.tool_update_preferences)),
+        _tool(
+            "proactivity_lookback_due",
+            "Report how many finished sessions are due for their "
+            "quiet look-back. Cheap; the look-back sweep checks this "
+            "before doing any real work.",
+            {}, [], wrap(runtime.tool_lookback_due)),
+        _tool(
+            "proactivity_upsert_task",
+            "Create or update a task in the plugin's local tasks "
+            "store, the always-on source the looks poll.",
+            {"title": {"type": "string"},
+             "id": {"type": "string"},
+             "status": {"type": "string"},
+             "due": {"type": "string"},
+             "notes": {"type": "string"}},
+            ["title"], wrap(runtime.tool_upsert_task)),
     ]
     for tool in tools:
         ctx.register_tool(**tool)
@@ -96,15 +132,36 @@ def register(ctx):
     ctx.register_hook("on_session_start", runtime.hook_session_start)
     ctx.register_hook("on_session_end", runtime.hook_session_end)
 
-    ctx.register_command(
-        "proactivity",
-        runtime.command_proactivity,
-        "Manage proactivity: status, pending, preferences, pauses.",
-    )
+    try:
+        ctx.register_command(
+            "proactivity",
+            runtime.command_proactivity,
+            "Manage proactivity: status, pending, preferences, pauses.",
+            args_hint=COMMAND_ARGS_HINT,
+        )
+    except TypeError:  # older Hermes without args_hint support
+        ctx.register_command(
+            "proactivity",
+            runtime.command_proactivity,
+            "Manage proactivity: status, pending, preferences, pauses.",
+        )
 
     try:
-        ctx.register_skill("proactivity", str(skill_path()))
+        ctx.register_skill("proactivity", str(skill_path()),
+                           description=SKILL_DESCRIPTION)
+    except TypeError:  # older Hermes without the description argument
+        try:
+            ctx.register_skill("proactivity", str(skill_path()))
+        except Exception as exc:
+            runtime.state.log("error", "skill_registration_failed", str(exc))
     except Exception as exc:
         runtime.state.log("error", "skill_registration_failed", str(exc))
+
+    # Release the SQLite connection when Hermes unloads the plugin
+    # (reload, disable, profile teardown); issue #24.
+    try:
+        ctx.on_unload(runtime.close)
+    except Exception:
+        pass
 
     runtime.start()
