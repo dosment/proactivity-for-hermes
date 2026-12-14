@@ -12,9 +12,22 @@ each look (what matters, what to prepare, what to leave alone).
 
 ## What it does
 
-- **Scheduled looks.** Morning, afternoon, and evening passes over your
-  calendar, email, and tasks (times configurable). A look that finds
-  nothing sends nothing.
+- **Scheduled looks & look-ahead.** Morning, afternoon, and evening
+  passes over your calendar, email, tasks, and optional MCP/plugin
+  connectors (times and look-ahead horizons configurable). Each look
+  briefs both `changed` items since the last watermark and `upcoming`
+  events or due tasks inside the look-ahead window, deduped per
+  occurrence. A look that finds nothing sends nothing.
+- **Optional urgent lane.** When `urgent.enabled` is turned on in
+  `config.json`, a monitor-gated `proactivity-urgent-sweep` checks for
+  time-critical items between scheduled looks without consuming
+  non-urgent items or moving watermarks.
+- **Volume dial, quiet hours, goals & feedback.** `PROACTIVITY.md`
+  supports `level` (`off|low|normal|high`), enforced `quiet_hours`
+  (`HH:MM-HH:MM`), `## Goals` (auto-archiving past target dates),
+  per-item feedback (`handled`, `not_useful`, `never`), `#<id>`
+  decision handles, and a plain-language activity log
+  (`/proactivity log [today|week]`, `/proactivity permits`).
 - **Quiet look-back.** When a session ends, a delayed pass (default 30
   minutes later) reviews the conversation for carry-forwards: open
   loops, promises, things worth watching. Look-back candidates cite
@@ -64,10 +77,11 @@ plugins (`<HERMES_HOME>/plugin-data/proactivity`) by default, or
 `$PROACTIVITY_DATA_DIR` when set. It holds `config.json`,
 `PROACTIVITY.md`, `state.db`, and `tasks.json`.
 
-The plugin also writes a small look-back monitor script to
-`<HERMES_HOME>/scripts/proactivity-lookback-monitor.py`. If you
-disable or uninstall the plugin, remove that file (and any remaining
-`proactivity-*` cron jobs) to clean up completely.
+The plugin also writes lightweight monitor scripts into
+`<HERMES_HOME>/scripts/` (`proactivity-lookback-monitor.py`, plus
+`proactivity-urgent-monitor.py` when the urgent lane is enabled). If
+you disable or uninstall the plugin, remove those files (and any
+remaining `proactivity-*` cron jobs) to clean up completely.
 
 A malformed `config.json` never stops the plugin loading: the bad
 value falls back to its default and the problem shows up as
@@ -81,6 +95,9 @@ directory to override defaults:
 ```json
 {
   "look_times": {"morning": "07:00", "afternoon": "13:00", "evening": "19:00"},
+  "lookahead_hours": {"morning": 36, "afternoon": 0, "evening": 30},
+  "timezone": "",
+  "urgent": {"enabled": false, "interval_minutes": 15, "override_quiet_hours": false},
   "idle_delay_minutes": 30,
   "delivery_route": "chat",
   "delivery_channel": "",
@@ -129,11 +146,92 @@ directory to override defaults:
   interface is `poll(since)` and `fetch(source_id)` in
   `proactivity/adapters/base.py`.
 
+- **MCP and native Hermes plugin connectors:** Instead of configuring
+  raw CalDAV/IMAP credentials twice, any source under `adapters.<name>`
+  can use `type: "mcp"` (calling `ctx.call_mcp(server, tool, args)`) or
+  `type: "tool"` (calling `ctx.dispatch_tool(tool, args)`, for example
+  Hermes's bundled `google` plugin). For MCP adapters, grant Hermes
+  access in `~/.hermes/config.yaml`:
+
+  ```yaml
+  plugins:
+    entries:
+      proactivity:
+        allow_gateway_injection: true   # lets /proactivity approve queue execution turns on gateway chats
+        mcp_allowlist:
+          - google-calendar
+          - gmail
+  ```
+
+- **Urgent lane (`urgent.enabled: true`):** `proactivity-urgent-monitor.py`
+  fingerprints `tasks.json`, IMAP (`STATUS UIDVALIDITY UIDNEXT`), and
+  CalDAV (`PROPFIND getctag/getetag`). Because Hermes sanitizes cron
+  script environments, add `PROACTIVITY_IMAP_PASSWORD` and/or
+  `PROACTIVITY_CALDAV_PASSWORD` to `terminal.env_passthrough` in
+  `~/.hermes/config.yaml` if you want the urgent monitor to watch
+  remote IMAP/CalDAV sources (MCP/tool connectors are checked by
+  scheduled looks, not the standalone urgent monitor script).
+- **Timezone (`timezone`):** Optional IANA zone name (e.g.
+  `"America/Chicago"`). Defaults to the host's local timezone for
+  interpreting date-only due dates (`YYYY-MM-DD`), all-day `VALUE=DATE`
+  calendar events, and floating times in look-ahead windows.
+
+  Example `config.json` snippets for Google Calendar and Gmail via MCP:
+
+  ```json
+  "adapters": {
+    "google_calendar": {
+      "type": "mcp",
+      "server": "google-calendar",
+      "kind": "event",
+      "list_tool": "list_events",
+      "list_args": {"calendarId": "primary"},
+      "get_tool": "get_event",
+      "get_id_arg": "eventId",
+      "get_args": {"calendarId": "primary"},
+      "since_arg": "updatedMin",
+      "upcoming_start_arg": "timeMin",
+      "upcoming_end_arg": "timeMax",
+      "items_path": "items",
+      "fields": {
+        "id": "id",
+        "timestamp": "updated",
+        "starts_at": ["start.dateTime", "start.date"],
+        "ends_at": ["end.dateTime", "end.date"],
+        "summary": "summary",
+        "description": "description"
+      }
+    },
+    "gmail": {
+      "type": "mcp",
+      "server": "gmail",
+      "kind": "message",
+      "list_tool": "list_messages",
+      "list_args": {"maxResults": 20},
+      "get_tool": "get_message",
+      "get_id_arg": "id",
+      "items_path": "messages",
+      "fields": {
+        "id": "id",
+        "timestamp": "internalDate",
+        "subject": "subject",
+        "from": "from",
+        "snippet": "snippet"
+      }
+    }
+  }
+  ```
+
 ## Steering it in conversation
 
-- `/proactivity status` and `/proactivity pending`
+- `/proactivity status`, `/proactivity pending`, `/proactivity decide`
+- `/proactivity approve <id>`, `/proactivity decline <id>`
+- `/proactivity log [today|week]`, `/proactivity permits`
+- `/proactivity feedback <delivered_id> <handled|not_useful|never> [topic]`
+- `/proactivity goal <text>`, `/proactivity ungoal <text>`
 - `/proactivity never <topic>`, `/proactivity tell <topic>`
 - `/proactivity permit <category>`, `/proactivity unpermit <category>`
+- `/proactivity more`, `/proactivity less`, `/proactivity off`, `/proactivity quiet <HH:MM-HH:MM|off>`
 - `/proactivity pause <YYYY-MM-DD>`, `/proactivity resume`
 
 The same changes are available to the agent as tools, so saying "stop
@@ -148,7 +246,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-146 tests, all passing. The suite covers dedupe and watermark
+167 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume, all three adapters (with
 fakes for IMAP and CalDAV), delivery routing and retry, a
 registration smoke test against a fake Hermes context, and a

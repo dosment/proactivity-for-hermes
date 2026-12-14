@@ -23,8 +23,11 @@ SKILL_DESCRIPTION = (
 )
 
 COMMAND_ARGS_HINT = (
-    "[status|pending|never <topic>|tell <topic>|permit <category>|"
-    "unpermit <category>|pause <YYYY-MM-DD>|resume]"
+    "[status|pending|decide|approve <id>|decline <id>|log [today|week]|"
+    "permits|feedback <id> <handled|not_useful|never> [topic]|"
+    "goal <text>|ungoal <text>|never <topic>|tell <topic>|"
+    "permit <category>|unpermit <category>|more|less|off|"
+    "quiet <HH:MM-HH:MM|off>|pause <YYYY-MM-DD>|resume]"
 )
 
 
@@ -72,10 +75,11 @@ def register(ctx):
             {}, [], wrap(runtime.tool_status)),
         _tool(
             "proactivity_collect_brief",
-            "Collect the brief for a proactivity look: new or changed "
-            "items from all sources since the last look, plus the "
-            "user's preferences. Windows: morning, afternoon, evening, "
-            "lookback. Returns a brief_id to pass back on submit.",
+            "Collect the brief for a proactivity look: changed items, "
+            "upcoming events/tasks within the look-ahead window, "
+            "preferences, goals, and recent feedback. Windows: morning, "
+            "afternoon, evening, lookback, urgent. Returns a brief_id "
+            "to pass back on submit.",
             {"window": {"type": "string"}},
             ["window"], wrap(runtime.tool_collect_brief)),
         _tool(
@@ -101,30 +105,55 @@ def register(ctx):
             ["report_id"], wrap(runtime.tool_finalize_report)),
         _tool(
             "proactivity_list_pending",
-            "List actions parked by the permissions gate that are "
-            "waiting for the user's decision.",
-            {}, [], wrap(runtime.tool_list_pending)),
+            "List actions parked by the permissions gate. Defaults to "
+            "status='pending'; pass status='approved' to inspect "
+            "slash-approved actions awaiting execution.",
+            {"status": {"type": "string",
+                        "enum": ["pending", "approved", "running",
+                                 "declined", "done", "failed"]}},
+            [], wrap(runtime.tool_list_pending)),
         _tool(
             "proactivity_resolve_pending",
-            "Record the user's decision on a pending action: approve "
-            "(re-verifies the evidence, returns the action payload "
-            "for you to execute, then call again with done or failed), "
+            "Record the user's decision or execution transition on a "
+            "pending action: approve (re-verifies evidence, returns the "
+            "action payload), claim (atomically moves approved -> "
+            "running so concurrent sessions cannot execute twice), "
             "decline, done, or failed. Transitions are strict and "
-            "atomic: approve and decline only from pending, done and "
-            "failed only from approved.",
+            "atomic: approve/decline from pending, claim from approved, "
+            "done/failed from running or approved.",
             {"id": {"type": "integer"},
              "decision": {"type": "string",
-                          "enum": ["approve", "decline", "done", "failed"]}},
+                          "enum": ["approve", "claim", "decline",
+                                   "done", "failed"]}},
             ["id", "decision"], wrap(runtime.tool_resolve_pending)),
         _tool(
             "proactivity_update_preferences",
             "Update PROACTIVITY.md from conversation. Actions: "
-            "add_tell, add_never, add_permit, remove_permit, "
-            "add_window, remove_window, pause_until (value is an ISO "
-            "date), resume.",
+            "add_tell, add_never, add_goal, remove_goal, add_permit, "
+            "remove_permit, add_window, remove_window, set_level "
+            "(off|low|normal|high), more, less, set_quiet_hours "
+            "(HH:MM-HH:MM or off), pause_until (ISO date), resume.",
             {"action": {"type": "string"},
              "value": {"type": "string"}},
             ["action"], wrap(runtime.tool_update_preferences)),
+        _tool(
+            "proactivity_activity_log",
+            "Return a plain-language timeline of what proactivity did "
+            "and why (delivered items, permitted actions, decisions, "
+            "dropped/held/blocked counts) for 'today' or 'week'.",
+            {"period": {"type": "string", "enum": ["today", "week"]}},
+            [], wrap(runtime.tool_activity_log)),
+        _tool(
+            "proactivity_feedback",
+            "Record user feedback on a delivered item: 'handled' "
+            "(suppresses follow-ups on its evidence), 'not_useful' "
+            "(shown in future briefs so the model learns), or 'never' "
+            "(adds topic to Never tell me about in one step).",
+            {"delivered_id": {"type": "integer"},
+             "feedback": {"type": "string",
+                          "enum": ["handled", "not_useful", "never"]},
+             "topic": {"type": "string"}},
+            ["delivered_id", "feedback"], wrap(runtime.tool_feedback)),
         _tool(
             "proactivity_lookback_due",
             "Report how many finished sessions are due for their "

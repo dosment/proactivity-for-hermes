@@ -55,6 +55,7 @@ from .config import Config, cron_expression
 
 SKILL_NAME = "proactivity:proactivity"
 LOOKBACK_MONITOR_SCRIPT = "proactivity-lookback-monitor.py"
+URGENT_MONITOR_SCRIPT = "proactivity-urgent-monitor.py"
 
 _MONITOR_SCRIPT_TEMPLATE = '''"""Hermes cron monitor for proactivity-for-hermes look-back sweep.
 
@@ -110,6 +111,208 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
+
+_URGENT_MONITOR_TEMPLATE = '''"""Hermes cron monitor for proactivity-for-hermes urgent sweep (issue #35).
+
+Polls cheap local and remote fingerprints (tasks.json, IMAP STATUS
+UIDVALIDITY/UIDNEXT, and CalDAV PROPFIND getctag/getetag) without
+waking an LLM. Prints a deterministic sorted fingerprint (empty stdout
+when nothing changed), so unchanged ticks cost zero tokens.
+
+Note: Hermes sanitizes cron script environments by default; for IMAP
+and CalDAV monitoring, list their password_env variable names under
+terminal.env_passthrough in ~/.hermes/config.yaml.
+"""
+
+import base64
+import hashlib
+import imaplib
+import json
+import os
+import re
+import sqlite3
+import sys
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+DB_PATH = Path({db_path!r})
+TASKS_PATH = Path({tasks_path!r})
+EMAIL_CFG = {email_cfg!r}
+CALENDAR_CFG = {calendar_cfg!r}
+
+
+def _load_known(conn):
+    wm = {{}}
+    seen = {{}}
+    urgent_seen = {{}}
+    handled = set()
+    try:
+        for adapter, ts in conn.execute("SELECT adapter, since_ts FROM watermarks"):
+            wm[adapter] = float(ts)
+        for k, h in conn.execute("SELECT dedupe_key, content_hash FROM seen_items"):
+            seen[k] = h
+        for k, h in conn.execute("SELECT dedupe_key, content_hash FROM urgent_seen"):
+            urgent_seen[k] = h
+        for (k,) in conn.execute("SELECT dedupe_key FROM handled_items"):
+            handled.add(k)
+    except sqlite3.OperationalError:
+        pass
+    return wm, seen, urgent_seen, handled
+
+
+def _fingerprint_imap(cfg):
+    host = cfg.get("host")
+    username = cfg.get("username")
+    password_env = cfg.get("password_env", "PROACTIVITY_IMAP_PASSWORD")
+    password = os.environ.get(password_env)
+    if not host or not username or password is None:
+        return None
+    port = int(cfg.get("port", 993))
+    folder = cfg.get("folder", "INBOX")
+    use_ssl = bool(cfg.get("use_ssl", True))
+    quoted = '"' + folder.replace("\\\\", "\\\\\\\\").replace('"', '\\\\"') + '"'
+    conn = None
+    try:
+        conn = (imaplib.IMAP4_SSL(host, port, timeout=10) if use_ssl
+                else imaplib.IMAP4(host, port, timeout=10))
+        conn.login(username, password)
+        status, data = conn.status(quoted, "(UIDVALIDITY UIDNEXT)")
+        if status != "OK" or not data:
+            return None
+        raw = b" ".join(d for d in data if isinstance(d, (bytes, bytearray))).decode(
+            "utf-8", errors="replace")
+        m_val = re.search(r"UIDVALIDITY\\s+(\\d+)", raw, re.IGNORECASE)
+        m_next = re.search(r"UIDNEXT\\s+(\\d+)", raw, re.IGNORECASE)
+        if m_val or m_next:
+            return f"email:{{m_val.group(1) if m_val else '0'}}:{{m_next.group(1) if m_next else '0'}}"
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+    return None
+
+
+def _fingerprint_caldav(cfg):
+    url = cfg.get("url")
+    username = cfg.get("username", "")
+    password_env = cfg.get("password_env", "PROACTIVITY_CALDAV_PASSWORD")
+    password = os.environ.get(password_env)
+    if not url or password is None:
+        return None
+    body = (
+        '<?xml version="1.0" encoding="utf-8" ?>'
+        '<D:propfind xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/">'
+        '<D:prop><CS:getctag/><D:getetag/></D:prop>'
+        '</D:propfind>'
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body,
+        headers={{"Content-Type": "application/xml; charset=utf-8", "Depth": "1"}},
+        method="PROPFIND",
+    )
+    if username:
+        token = base64.b64encode(f"{{username}}:{{password}}".encode()).decode()
+        req.add_unredirected_header("Authorization", f"Basic {{token}}")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            xml_text = resp.read().decode("utf-8", errors="replace")
+        root = ET.fromstring(xml_text)
+        tokens = []
+        for elem in root.iter():
+            tag = elem.tag.lower()
+            if (tag.endswith("getctag") or tag.endswith("getetag")) and elem.text:
+                tokens.append(f"{{tag.split('}}')[-1]}}={{elem.text.strip()}}")
+        if tokens:
+            digest = hashlib.sha256("\\n".join(sorted(set(tokens))).encode()).hexdigest()
+            return f"calendar:{{digest[:16]}}"
+    except Exception:
+        return None
+    return None
+
+
+def main() -> int:
+    if not DB_PATH.is_file():
+        return 0
+    try:
+        conn = sqlite3.connect(
+            f"file:{{DB_PATH}}?mode=ro", uri=True, timeout=5.0)
+        try:
+            wm, seen, urgent_seen, handled = _load_known(conn)
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return 0
+
+    lines = []
+    if TASKS_PATH.is_file():
+        try:
+            data = json.loads(TASKS_PATH.read_text(encoding="utf-8"))
+            mtime = TASKS_PATH.stat().st_mtime
+            since = wm.get("tasks")
+            if since is not None and isinstance(data, dict):
+                for task in data.get("tasks", []):
+                    if not isinstance(task, dict) or "id" not in task:
+                        continue
+                    ts = float(task.get("updated_at") or mtime)
+                    if ts <= since:
+                        continue
+                    payload = {{
+                        "title": task.get("title", ""),
+                        "status": task.get("status", "open"),
+                        "due": task.get("due"),
+                        "notes": task.get("notes", ""),
+                    }}
+                    ch = hashlib.sha256(
+                        json.dumps(payload, sort_keys=True, default=str).encode()
+                    ).hexdigest()
+                    key = f"tasks:{{task['id']}}"
+                    if key in handled:
+                        continue
+                    if seen.get(key) == ch or urgent_seen.get(key) == ch:
+                        continue
+                    lines.append(f"{{key}}:{{ch[:12]}}")
+        except Exception:
+            pass
+
+    if EMAIL_CFG:
+        fp = _fingerprint_imap(EMAIL_CFG)
+        if fp:
+            lines.append(fp)
+    if CALENDAR_CFG:
+        fp = _fingerprint_caldav(CALENDAR_CFG)
+        if fp:
+            lines.append(fp)
+
+    lines.sort()
+    if lines:
+        sys.stdout.write("\\n".join(lines) + "\\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+URGENT_PROMPT = (
+    "Run the proactivity urgent look now, following the "
+    "proactivity:proactivity skill: call proactivity_collect_brief "
+    "with window \"urgent\". Judge the briefed items against a strict "
+    "urgency bar: surface ONLY items that require action or a decision "
+    "before the next scheduled look. Leave non-urgent items out (they "
+    "stay unseen for the next scheduled look). Call "
+    "proactivity_submit_candidates with window \"urgent\", the brief_id, "
+    "your urgent candidates as JSON (empty list if nothing is urgent), "
+    "and delivery_mode \"final_response\". If the report lists "
+    "execute_actions, run each one, call proactivity_resolve_pending "
+    "with \"done\" (or \"failed\") for its id, and call "
+    "proactivity_finalize_report with report_id. Make your final "
+    "response exactly that final_response field, verbatim."
+)
 
 LOOK_PROMPT = (
     "Run the proactivity {window} look now, following the "
@@ -198,8 +401,59 @@ def ensure_lookback_monitor_script(
     return LOOKBACK_MONITOR_SCRIPT
 
 
+def ensure_urgent_monitor_script(
+    config: Config, scripts_dir: Optional[Path],
+) -> Optional[str]:
+    """Write the urgent-lane monitor script into `<HERMES_HOME>/scripts/`
+    when `config.urgent["enabled"]` is True (issue #35).
+
+    Embeds non-secret IMAP/CalDAV coordinates (never passwords — only
+    the password_env name) so the script can cheaply fingerprint mail
+    and calendar alongside local tasks.json.
+    """
+    if scripts_dir is None or not config.urgent.get("enabled"):
+        return None
+    scripts_dir = Path(scripts_dir)
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    target = scripts_dir / URGENT_MONITOR_SCRIPT
+    raw_email = config.adapters.get("email")
+    email_cfg = None
+    if isinstance(raw_email, dict) and raw_email.get("host") \
+            and raw_email.get("username") \
+            and str(raw_email.get("type", "")).lower() not in ("mcp", "tool"):
+        email_cfg = {
+            "host": str(raw_email["host"]),
+            "port": int(raw_email.get("port", 993)),
+            "username": str(raw_email["username"]),
+            "folder": str(raw_email.get("folder", "INBOX")),
+            "password_env": str(raw_email.get(
+                "password_env", "PROACTIVITY_IMAP_PASSWORD")),
+            "use_ssl": bool(raw_email.get("use_ssl", True)),
+        }
+    raw_cal = config.adapters.get("calendar")
+    calendar_cfg = None
+    if isinstance(raw_cal, dict) and raw_cal.get("url") \
+            and str(raw_cal.get("type", "")).lower() not in ("mcp", "tool"):
+        calendar_cfg = {
+            "url": str(raw_cal["url"]),
+            "username": str(raw_cal.get("username", "")),
+            "password_env": str(raw_cal.get(
+                "password_env", "PROACTIVITY_CALDAV_PASSWORD")),
+        }
+    content = _URGENT_MONITOR_TEMPLATE.format(
+        db_path=str(config.state_db_path.resolve()),
+        tasks_path=str(config.tasks_path.resolve()),
+        email_cfg=email_cfg,
+        calendar_cfg=calendar_cfg,
+    )
+    if not target.exists() or target.read_text(encoding="utf-8") != content:
+        target.write_text(content, encoding="utf-8")
+    return URGENT_MONITOR_SCRIPT
+
+
 def desired_jobs(config: Config,
-                 monitor_script: Optional[str] = None) -> list[dict]:
+                 monitor_script: Optional[str] = None,
+                 urgent_monitor_script: Optional[str] = None) -> list[dict]:
     """The cron jobs this plugin wants to exist, as plain dicts."""
     # Hermes delivers a cron job's final response to its deliver
     # target, and targets combine with commas (issue #8): the channel
@@ -240,6 +494,21 @@ def desired_jobs(config: Config,
     if monitor_script:
         lookback_job["monitor"] = monitor_script
     jobs.append(lookback_job)
+    if config.urgent.get("enabled"):
+        interval = max(1, min(59, int(config.urgent.get("interval_minutes", 15))))
+        urgent_job = {
+            "name": "proactivity-urgent-sweep",
+            "schedule": f"*/{interval} * * * *",
+            "prompt": URGENT_PROMPT,
+            "window": "urgent",
+            "deliver": deliver,
+            "skills": [SKILL_NAME],
+            "attach_to_session": True,
+            "wrap_response": "off",
+        }
+        if urgent_monitor_script:
+            urgent_job["monitor"] = urgent_monitor_script
+        jobs.append(urgent_job)
     return jobs
 
 
@@ -480,6 +749,7 @@ class ManifestCronBackend(CronBackend):
 def register_triggers(ctx, config: Config, state) -> tuple[CronBackend, list]:
     """Try the dispatch backend; fall back to the manifest backend."""
     monitor_script = None
+    urgent_monitor_script = None
     scripts_dir = resolve_scripts_dir(ctx, config)
     if scripts_dir is not None:
         try:
@@ -487,7 +757,16 @@ def register_triggers(ctx, config: Config, state) -> tuple[CronBackend, list]:
                 config, scripts_dir)
         except Exception as exc:
             state.log("warning", "monitor_script_failed", str(exc))
-    jobs = desired_jobs(config, monitor_script=monitor_script)
+        try:
+            urgent_monitor_script = ensure_urgent_monitor_script(
+                config, scripts_dir)
+        except Exception as exc:
+            state.log("warning", "urgent_monitor_script_failed", str(exc))
+    jobs = desired_jobs(
+        config,
+        monitor_script=monitor_script,
+        urgent_monitor_script=urgent_monitor_script,
+    )
     backend: CronBackend = DispatchCronBackend(ctx)
     try:
         lines = backend.register(jobs)

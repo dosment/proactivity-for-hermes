@@ -20,17 +20,70 @@ import json
 import os
 import tempfile
 import time
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from .base import Item, SourceAdapter, SourceUnavailable
+
+_DONE_STATUSES = frozenset({"done", "completed", "cancelled", "canceled", "closed"})
+
+
+def _resolve_tz(tz: Optional[tzinfo | str] = None) -> tzinfo:
+    if isinstance(tz, str) and tz.strip():
+        try:
+            return ZoneInfo(tz.strip())
+        except Exception:
+            pass
+    if isinstance(tz, tzinfo):
+        return tz
+    return datetime.now().astimezone().tzinfo
+
+
+def parse_due_range(due, tz: Optional[tzinfo | str] = None
+                    ) -> Optional[tuple[float, float]]:
+    """Parse a task `due` string into a (start_ts, end_ts) epoch range
+    in the user's local/configured timezone (issue #34).
+
+    - Date-only (`YYYY-MM-DD`): spans the entire local day
+      `[00:00:00 local, next_day 00:00:00 local)`, so a task due today
+      still matches a morning look run at 07:00 local time.
+    - Naive datetime (`YYYY-MM-DDTHH:MM`): interpreted in local/configured tz.
+    - Offset/Z-aware datetime: interpreted in its explicit timezone.
+    """
+    if not due:
+        return None
+    raw = str(due).strip()
+    if not raw:
+        return None
+    local_tz = _resolve_tz(tz)
+    try:
+        if "T" in raw or " " in raw:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=local_tz)
+            ts = dt.timestamp()
+            return ts, ts
+        start_dt = datetime.fromisoformat(raw).replace(tzinfo=local_tz)
+        end_dt = start_dt + timedelta(days=1)
+        return start_dt.timestamp(), end_dt.timestamp()
+    except ValueError:
+        return None
+
+
+def parse_due_timestamp(due, tz: Optional[tzinfo | str] = None) -> Optional[float]:
+    """Return the start timestamp of a task `due` string in local/configured tz."""
+    rng = parse_due_range(due, tz=tz)
+    return None if rng is None else rng[0]
 
 
 class TasksAdapter(SourceAdapter):
     name = "tasks"
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, tz: Optional[tzinfo | str] = None):
         self.path = Path(path)
+        self.tz = tz
 
     # -- store helpers ------------------------------------------------------
 
@@ -117,3 +170,19 @@ class TasksAdapter(SourceAdapter):
             if str(task.get("id")) == source_id:
                 return self._to_item(task, mtime)
         return None
+
+    def upcoming(self, window_start: float, window_end: float) -> list[Item]:
+        """Open tasks whose `due` date/time overlaps [window_start, window_end]
+        in the user's local/configured timezone (issue #34)."""
+        tasks, mtime = self._read()
+        out: list[Item] = []
+        for task in tasks:
+            status = str(task.get("status", "open")).strip().lower()
+            if status in _DONE_STATUSES:
+                continue
+            due_rng = parse_due_range(task.get("due"), tz=self.tz)
+            if due_rng is not None:
+                due_start, due_end = due_rng
+                if due_end >= window_start and due_start <= window_end:
+                    out.append(self._to_item(task, mtime))
+        return out

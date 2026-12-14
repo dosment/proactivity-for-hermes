@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from .adapters import build_adapters
 from .config import Config
 from .delivery import DeliveryRouter, hermes_transport
+from .gates import normalize_category
 from .look import LookEngine
 from .preferences import PreferencesFile
 from .state import StateStore
@@ -33,7 +35,7 @@ class PluginRuntime:
         self.state = StateStore(self.config.state_db_path)
         self.prefs_file = PreferencesFile(self.config.preferences_path)
         self.preferences = self.prefs_file.load()
-        self.adapters = build_adapters(self.config)
+        self.adapters = build_adapters(self.config, ctx=ctx)
         transport = hermes_transport(ctx) if ctx is not None else None
         self.router = DeliveryRouter(
             transport=transport,
@@ -63,6 +65,10 @@ class PluginRuntime:
             router=self.router,
             idle_delay_seconds=self.config.idle_delay_minutes * 60,
             held_max_attempts=self.config.held_max_attempts,
+            lookahead_hours=self.config.lookahead_hours,
+            urgent_overrides_quiet_hours=bool(
+                self.config.urgent.get("override_quiet_hours", False)),
+            tz=self.config.timezone or None,
         )
         self.cron_backend = None
         self.cron_lines: list[str] = []
@@ -103,18 +109,42 @@ class PluginRuntime:
         # changed the file since the last look (issue #25).
         self.refresh_preferences()
         pending = self.state.list_pending()
-        return _json({
+        urgent_enabled = bool(self.config.urgent.get("enabled", False))
+        urgent_passthrough: list[str] = []
+        if urgent_enabled:
+            raw_email = self.config.adapters.get("email")
+            if isinstance(raw_email, dict) and raw_email.get("host") \
+                    and str(raw_email.get("type", "")).lower() not in ("mcp", "tool"):
+                urgent_passthrough.append(str(raw_email.get(
+                    "password_env", "PROACTIVITY_IMAP_PASSWORD")))
+            raw_cal = self.config.adapters.get("calendar")
+            if isinstance(raw_cal, dict) and raw_cal.get("url") \
+                    and str(raw_cal.get("type", "")).lower() not in ("mcp", "tool"):
+                urgent_passthrough.append(str(raw_cal.get(
+                    "password_env", "PROACTIVITY_CALDAV_PASSWORD")))
+        payload = {
             "data_dir": str(self.config.data_dir),
             "delivery_route": self.config.delivery_route,
             "dry_run": self.config.dry_run,
             "config_error": self.config.config_error,
             "paused_until": self.preferences.paused_until,
+            "level": self.preferences.level,
+            "quiet_hours": self.preferences.quiet_hours,
+            "goals": self.preferences.goals,
             "permits": sorted(self.preferences.permits),
             "adapters": list(self.adapters.keys()),
             "pending_actions": len(pending),
             "held_candidates": len(self.state.list_held()),
+            "urgent_enabled": urgent_enabled,
             "cron": self.cron_lines,
-        })
+        }
+        if urgent_passthrough:
+            payload["urgent_monitor_note"] = (
+                "Add these variables to terminal.env_passthrough in "
+                "~/.hermes/config.yaml so proactivity-urgent-monitor.py "
+                f"can watch remote sources: {', '.join(urgent_passthrough)}"
+            )
+        return _json(payload)
 
     def tool_collect_brief(self, params: dict) -> str:
         window = params.get("window", "morning")
@@ -194,7 +224,8 @@ class PluginRuntime:
         return _json({"ok": True, "task": saved})
 
     def tool_list_pending(self, params: dict) -> str:
-        return _json({"pending": self.state.list_pending()})
+        status = str((params or {}).get("status", "pending")).strip().lower()
+        return _json({"pending": self.state.list_pending(status=status)})
 
     def _verify_pending_evidence(self, entry: dict) -> Optional[str]:
         """Re-check a parked action's evidence against its sources.
@@ -272,6 +303,24 @@ class PluginRuntime:
                                "pending with decision \"done\" (or "
                                "\"failed\" if execution fails).",
             })
+        if decision == "claim":
+            if not self.state.transition_pending_status(
+                    pending_id, "approved", "running"):
+                current = self.state.get_pending(pending_id)
+                cur_status = current["status"] if current else status
+                return _json({
+                    "error": f"cannot claim action #{pending_id}: "
+                             f"it is {cur_status}, not approved",
+                    "status": cur_status})
+            return _json({
+                "id": pending_id,
+                "status": "running",
+                "action": entry["action"],
+                "instruction": "Execute this action now with your own "
+                               "tools, then call proactivity_resolve_"
+                               "pending with decision \"done\" (or "
+                               "\"failed\" if execution fails).",
+            })
         if decision == "decline":
             if not self.state.transition_pending_status(
                     pending_id, "pending", "declined"):
@@ -283,13 +332,18 @@ class PluginRuntime:
                     "status": cur_status})
             return _json({"id": pending_id, "status": "declined"})
         if decision in ("done", "failed"):
-            if not self.state.transition_pending_status(
-                    pending_id, "approved", decision):
+            # Accept completion from either 'running' (claimed) or
+            # 'approved' (direct single-session execution).
+            won = self.state.transition_pending_status(
+                pending_id, "running", decision) or \
+                self.state.transition_pending_status(
+                    pending_id, "approved", decision)
+            if not won:
                 current = self.state.get_pending(pending_id)
                 cur_status = current["status"] if current else status
                 return _json({
                     "error": f"cannot mark action #{pending_id} {decision}: "
-                             f"it is {cur_status}, not approved",
+                             f"it is {cur_status}, not approved or running",
                     "status": cur_status})
             return _json({"id": pending_id, "status": decision})
         return _json({"error": f"unknown decision: {decision}"})
@@ -298,15 +352,245 @@ class PluginRuntime:
         action = str(params["action"])
         value = str(params.get("value", ""))
         prefs = self.prefs_file.update(action, value)
+        # Track permit grant/revoke timestamps for `/proactivity permits`
+        # (issue #39).
+        if action == "add_permit" and value.strip():
+            self.state.record_permit_granted(normalize_category(value))
+        elif action == "remove_permit" and value.strip():
+            self.state.remove_permit_history(normalize_category(value))
         self.refresh_preferences()
         return _json({
             "ok": True,
             "tell_about": prefs.tell_about,
             "never_about": prefs.never_about,
+            "goals": prefs.goals,
+            "archived_goals": prefs.archived_goals,
             "windows": prefs.windows,
+            "level": prefs.level,
+            "quiet_hours": prefs.quiet_hours,
             "permits": sorted(prefs.permits),
             "paused_until": prefs.paused_until,
         })
+
+    def tool_activity_log(self, params: dict) -> str:
+        """Plain-language timeline of what proactivity did and why
+        (issue #39)."""
+        period = str(params.get("period", "week")).strip().lower()
+        if period not in ("today", "week"):
+            return _json({"error": "period must be 'today' or 'week'"})
+        now = time.time()
+        if period == "today":
+            start_dt = datetime.now().replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            since_ts = start_dt.timestamp()
+        else:
+            since_ts = now - 7 * 86400.0
+
+        looks = self.state.list_look_history(since_ts)
+        timeline = []
+        lines = [f"Proactivity activity ({period}):"]
+        for entry in looks:
+            when = datetime.fromtimestamp(entry["ts"]).strftime(
+                "%Y-%m-%d %H:%M")
+            exec_items = []
+            for pid in entry.get("execute_action_ids", []):
+                row = self.state.get_pending(int(pid))
+                if row:
+                    exec_items.append({
+                        "summary": row["summary"],
+                        "status": row["status"],
+                    })
+            for summary in entry.get("executed", []):
+                exec_items.append({"summary": summary, "status": "done"})
+            dec_items = []
+            for pid in entry.get("decision_ids", []):
+                row = self.state.get_pending(int(pid))
+                if row:
+                    dec_items.append({
+                        "id": row["id"],
+                        "summary": row["summary"],
+                        "status": row["status"],
+                    })
+            item = {
+                "when": when,
+                "window": entry["window"],
+                "delivered": entry.get("delivered", []),
+                "actions": exec_items,
+                "decisions": dec_items,
+                "dropped": int(entry.get("dropped", 0)),
+                "rejected": int(entry.get("rejected", 0)),
+                "held": int(entry.get("held", 0)),
+                "blocked_topics": entry.get("blocked_topics", []),
+                "capped_by_level": int(entry.get("capped_by_level", 0)),
+            }
+            timeline.append(item)
+            parts = []
+            if item["delivered"]:
+                parts.append(
+                    "delivered: " + "; ".join(item["delivered"]))
+            if exec_items:
+                parts.append("permitted actions: " + "; ".join(
+                    f"{a['summary']} ({a['status']})" for a in exec_items))
+            if dec_items:
+                parts.append("decisions: " + "; ".join(
+                    f"#{d['id']} {d['summary']} ({d['status']})"
+                    for d in dec_items))
+            counts = []
+            if item["dropped"]:
+                counts.append(f"{item['dropped']} dropped")
+            if item["held"]:
+                counts.append(f"{item['held']} held")
+            if item["blocked_topics"]:
+                topics = ", ".join(sorted(set(item["blocked_topics"])))
+                counts.append(
+                    f"{len(item['blocked_topics'])} blocked ({topics})")
+            if item["capped_by_level"]:
+                counts.append(f"{item['capped_by_level']} capped by level")
+            if counts:
+                parts.append("filtered: " + ", ".join(counts))
+            detail = " | ".join(parts) if parts else "nothing to surface"
+            lines.append(f"- [{when}] {item['window']} look: {detail}")
+        if not timeline:
+            lines.append("- No looks recorded in this period.")
+        return _json({
+            "period": period,
+            "looks": timeline,
+            "summary_text": "\n".join(lines),
+        })
+
+    def tool_feedback(self, params: dict) -> str:
+        """Record user feedback on a delivered item (issue #41):
+        handled, not_useful, or never (adds a never-list entry in one step)."""
+        delivered_id = int(params["delivered_id"])
+        feedback = str(params["feedback"]).strip().lower()
+        if feedback not in ("handled", "not_useful", "never"):
+            return _json({
+                "error": "feedback must be 'handled', 'not_useful', or 'never'"
+            })
+        row = self.state.get_delivered(delivered_id)
+        if row is None:
+            return _json({"error": f"no delivered item #{delivered_id}"})
+        topic = str(params.get("topic") or "").strip()
+        if feedback == "never":
+            topic = topic or row["summary"]
+            self.prefs_file.update("add_never", topic)
+            self.refresh_preferences()
+        fid = self.state.record_feedback(
+            delivered_id=delivered_id,
+            feedback=feedback,
+            topic=topic,
+            summary=row["summary"],
+            kind=row["kind"],
+            refs=row["refs"],
+        )
+        return _json({
+            "ok": True,
+            "feedback_id": fid,
+            "delivered_id": delivered_id,
+            "feedback": feedback,
+            "topic": topic or None,
+        })
+
+    def _format_permits(self) -> str:
+        """List active permits with their grant timestamps (issue #39)."""
+        self.refresh_preferences()
+        history = self.state.list_permit_history()
+        entries = []
+        for cat in sorted(self.preferences.permits):
+            norm = normalize_category(cat)
+            ts = history.get(norm)
+            if ts is None:
+                # Sync permits added by hand-editing PROACTIVITY.md.
+                self.state.record_permit_granted(norm)
+                ts = self.state.list_permit_history().get(norm)
+            granted_iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime(
+                "%Y-%m-%d %H:%M UTC") if ts else "unknown"
+            entries.append({"category": norm, "granted_at": granted_iso})
+        if not entries:
+            return "No standing permits granted."
+        lines = ["Standing permits:"] + [
+            f"- {e['category']} (granted {e['granted_at']})" for e in entries
+        ]
+        return "\n".join(lines)
+
+    def _slash_approve(self, pending_id: int) -> str:
+        """Approve a pending action from a slash command (issue #38).
+
+        A slash command does not run an LLM turn, so after approving we
+        try `ctx.inject_message` to queue an agent turn that executes
+        the action and resolves it done/failed. When injection is not
+        available (or denied), return clear plain text so the user knows
+        how to trigger execution instead of showing agent-facing tool JSON.
+        """
+        raw = json.loads(self.tool_resolve_pending(
+            {"id": pending_id, "decision": "approve"}))
+        if "error" in raw:
+            return f"Could not approve #{pending_id}: {raw['error']}"
+        entry = self.state.get_pending(pending_id)
+        summary = entry["summary"] if entry else f"action #{pending_id}"
+        injected = False
+        inject_fn = getattr(self.ctx, "inject_message", None) \
+            if self.ctx is not None else None
+        if callable(inject_fn):
+            prompt = (
+                f"Execute approved proactivity action #{pending_id} "
+                f"({summary}): first call proactivity_resolve_pending("
+                f"id={pending_id}, decision='claim') to claim it "
+                f"atomically (stop if the claim fails because another "
+                f"session already claimed it), run the returned action "
+                f"payload with your tools, then call "
+                f"proactivity_resolve_pending(id={pending_id}, "
+                f"decision='done') (or 'failed' if execution fails)."
+            )
+            try:
+                injected = bool(inject_fn(prompt))
+            except Exception as exc:
+                self.state.log("warning", "slash_approve_inject_failed",
+                               f"#{pending_id}: {exc}")
+                injected = False
+        if injected:
+            return (f"Approved #{pending_id} ({summary}). "
+                    "Queued an agent turn to run it.")
+        return (f"Approved #{pending_id} ({summary}). "
+                f"Say 'run #{pending_id}' in chat to execute it.")
+
+    def _interactive_decide(self) -> str:
+        """Use Hermes `ctx.ask_choice` inside a sync slash-command
+        handler to approve or decline a pending action in one step
+        (issue #38)."""
+        pending = self.state.list_pending()
+        if not pending:
+            return "No pending decisions."
+        ask_choice = getattr(self.ctx, "ask_choice", None) \
+            if self.ctx is not None else None
+        if not callable(ask_choice):
+            lines = ["Pending decisions (use /proactivity approve <id> "
+                     "or /proactivity decline <id>):"]
+            for p in pending:
+                lines.append(f"- #{p['id']}: {p['summary']}")
+            return "\n".join(lines)
+        choices = [
+            {"value": str(p["id"]),
+             "label": f"#{p['id']} {p['summary']}"}
+            for p in pending
+        ]
+        picked = ask_choice("Choose a pending decision:", choices)
+        if not picked:
+            return "Cancelled."
+        action = ask_choice(
+            f"Decision for #{picked}:",
+            [
+                {"value": "approve", "label": "Approve"},
+                {"value": "decline", "label": "Decline"},
+                {"value": "cancel", "label": "Cancel"},
+            ],
+        )
+        if action == "approve":
+            return self._slash_approve(int(picked))
+        if action == "decline":
+            return self.tool_resolve_pending(
+                {"id": int(picked), "decision": "decline"})
+        return "Cancelled."
 
     # -- slash command -----------------------------------------------------------
 
@@ -319,6 +603,45 @@ class PluginRuntime:
                 return self.tool_status({})
             if cmd == "pending":
                 return self.tool_list_pending({})
+            if cmd == "decide":
+                return self._interactive_decide()
+            if cmd == "approve":
+                if not rest.strip().isdigit():
+                    return "Usage: /proactivity approve <id>"
+                return self._slash_approve(int(rest.strip()))
+            if cmd == "decline":
+                if not rest.strip().isdigit():
+                    return _json({"error": "Usage: /proactivity decline <id>"})
+                return self.tool_resolve_pending(
+                    {"id": int(rest.strip()), "decision": "decline"})
+            if cmd == "log":
+                period = rest.strip() or "week"
+                out = json.loads(self.tool_activity_log({"period": period}))
+                if "error" in out:
+                    return _json(out)
+                return out["summary_text"]
+            if cmd == "permits":
+                return self._format_permits()
+            if cmd == "feedback":
+                fb_parts = rest.strip().split(maxsplit=2)
+                if len(fb_parts) < 2 or not fb_parts[0].isdigit():
+                    return _json({
+                        "error": "Usage: /proactivity feedback "
+                                 "<delivered_id> <handled|not_useful|never> "
+                                 "[topic]"})
+                payload = {
+                    "delivered_id": int(fb_parts[0]),
+                    "feedback": fb_parts[1],
+                }
+                if len(fb_parts) == 3:
+                    payload["topic"] = fb_parts[2]
+                return self.tool_feedback(payload)
+            if cmd == "goal":
+                return self.tool_update_preferences(
+                    {"action": "add_goal", "value": rest})
+            if cmd == "ungoal":
+                return self.tool_update_preferences(
+                    {"action": "remove_goal", "value": rest})
             if cmd == "never":
                 return self.tool_update_preferences(
                     {"action": "add_never", "value": rest})
@@ -331,6 +654,18 @@ class PluginRuntime:
             if cmd == "unpermit":
                 return self.tool_update_preferences(
                     {"action": "remove_permit", "value": rest})
+            if cmd == "more":
+                return self.tool_update_preferences(
+                    {"action": "more", "value": ""})
+            if cmd == "less":
+                return self.tool_update_preferences(
+                    {"action": "less", "value": ""})
+            if cmd == "off":
+                return self.tool_update_preferences(
+                    {"action": "set_level", "value": "off"})
+            if cmd == "quiet":
+                return self.tool_update_preferences(
+                    {"action": "set_quiet_hours", "value": rest})
             if cmd == "pause":
                 return self.tool_update_preferences(
                     {"action": "pause_until", "value": rest})
@@ -339,9 +674,13 @@ class PluginRuntime:
                     {"action": "resume", "value": ""})
         except Exception as exc:
             return _json({"error": str(exc)})
-        return ("Usage: /proactivity [status|pending|"
-                "never <topic>|tell <topic>|permit <category>|"
-                "unpermit <category>|pause <YYYY-MM-DD>|resume]")
+        return ("Usage: /proactivity [status|pending|decide|approve <id>|"
+                "decline <id>|log [today|week]|permits|"
+                "feedback <id> <handled|not_useful|never> [topic]|"
+                "goal <text>|ungoal <text>|never <topic>|tell <topic>|"
+                "permit <category>|unpermit <category>|"
+                "more|less|off|quiet <HH:MM-HH:MM|off>|"
+                "pause <YYYY-MM-DD>|resume]")
 
     # -- hooks ---------------------------------------------------------------------
 

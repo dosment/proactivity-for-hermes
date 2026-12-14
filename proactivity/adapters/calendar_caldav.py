@@ -45,7 +45,7 @@ import re
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -104,9 +104,11 @@ def _split_prop(line: str) -> tuple[str, dict, str]:
     return name, params, value
 
 
-def _parse_ical_dt(value: str, params: Optional[dict] = None) -> Optional[float]:
+def _parse_ical_dt(value: str, params: Optional[dict] = None,
+                   default_tz: Optional[tzinfo] = None) -> Optional[float]:
     value = value.strip()
     params = params or {}
+    fallback_tz = default_tz if default_tz is not None else timezone.utc
     try:
         if value.endswith("Z") and "T" in value:
             dt = datetime.strptime(value, "%Y%m%dT%H%M%SZ")
@@ -118,20 +120,126 @@ def _parse_ical_dt(value: str, params: Optional[dict] = None) -> Optional[float]
                 try:
                     dt = dt.replace(tzinfo=ZoneInfo(tzid))
                 except Exception:
-                    dt = dt.replace(tzinfo=timezone.utc)
+                    dt = dt.replace(tzinfo=fallback_tz)
             else:
-                # Floating time: read as UTC so the result does not
-                # depend on the host's local zone.
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=fallback_tz)
         else:
             dt = datetime.strptime(value, "%Y%m%d")
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=fallback_tz)
     except ValueError:
         return None
     return dt.timestamp()
 
 
-def parse_vevents(ical_text: str) -> list[dict]:
+def _expand_rrule(event: dict, window_start: float,
+                  window_end: float) -> list[float]:
+    """Bounded stdlib expansion of basic RFC 5545 RRULEs (DAILY, WEEKLY,
+    MONTHLY with optional INTERVAL, COUNT, UNTIL, BYDAY) into occurrence
+    start timestamps within [window_start, window_end] (issue #34)."""
+    rrule_raw = event.get("rrule")
+    dtstart = event.get("dtstart")
+    if not rrule_raw or dtstart is None:
+        return []
+    parts: dict[str, str] = {}
+    for token in str(rrule_raw).split(";"):
+        if "=" in token:
+            k, v = token.split("=", 1)
+            parts[k.strip().upper()] = v.strip().upper()
+    freq = parts.get("FREQ")
+    if freq not in ("DAILY", "WEEKLY", "MONTHLY"):
+        return []
+    try:
+        interval = max(1, int(parts.get("INTERVAL", "1")))
+    except ValueError:
+        interval = 1
+    count: Optional[int] = None
+    if "COUNT" in parts:
+        try:
+            count = max(1, int(parts["COUNT"]))
+        except ValueError:
+            count = None
+    until: Optional[float] = None
+    if "UNTIL" in parts:
+        until = _parse_ical_dt(parts["UNTIL"])
+    byday_map = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+    bydays: Optional[list[int]] = None
+    if "BYDAY" in parts:
+        parsed_days = [byday_map[d[-2:]] for d in parts["BYDAY"].split(",")
+                       if len(d) >= 2 and d[-2:] in byday_map]
+        if parsed_days:
+            bydays = sorted(set(parsed_days))
+
+    exdates = set(event.get("exdates") or [])
+    start_dt = datetime.fromtimestamp(float(dtstart), tz=timezone.utc)
+    limit_end = min(window_end, until) if until is not None else window_end
+    if dtstart > limit_end:
+        return []
+
+    out: list[float] = []
+    emitted = 0
+    max_steps = 2000
+
+    def _add_candidate(cand_dt: datetime) -> bool:
+        nonlocal emitted
+        ts = cand_dt.timestamp()
+        if ts < dtstart:
+            return True
+        if until is not None and ts > until:
+            return False
+        emitted += 1
+        if count is not None and emitted > count:
+            return False
+        if ts > window_end:
+            return False
+        if ts >= window_start and ts not in exdates:
+            out.append(ts)
+        return True
+
+    if freq == "DAILY":
+        cur = start_dt
+        for _ in range(max_steps):
+            if not _add_candidate(cur):
+                break
+            cur = cur + timedelta(days=interval)
+    elif freq == "WEEKLY":
+        days = bydays or [start_dt.weekday()]
+        week_start = start_dt - timedelta(days=start_dt.weekday())
+        for _ in range(max_steps):
+            stop = False
+            for wd in days:
+                cand = week_start + timedelta(days=wd)
+                if not _add_candidate(cand):
+                    stop = True
+                    break
+            if stop:
+                break
+            week_start = week_start + timedelta(weeks=interval)
+    elif freq == "MONTHLY":
+        year, month, day = start_dt.year, start_dt.month, start_dt.day
+        for _ in range(max_steps):
+            # Clamp day to valid end of month when needed (e.g. 31st -> 28/30).
+            d = day
+            cand = None
+            while d >= 28:
+                try:
+                    cand = start_dt.replace(year=year, month=month, day=d)
+                    break
+                except ValueError:
+                    d -= 1
+            if cand is None or not _add_candidate(cand):
+                break
+            total_months = (year * 12 + (month - 1)) + interval
+            year, month = divmod(total_months, 12)
+            month += 1
+    return out
+
+
+def _occ_id_from_ts(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def parse_vevents(ical_text: str,
+                  default_tz: Optional[tzinfo] = None) -> list[dict]:
     """Extract VEVENTs as dicts with uid, changed_ts, and display fields.
 
     Sub-components nested inside a VEVENT (VALARM, for example) are
@@ -169,13 +277,25 @@ def parse_vevents(ical_text: str) -> list[dict]:
             current["description"] = _unescape_text(value.strip())
         elif name == "RECURRENCE-ID":
             current["recurrence_id"] = value.strip()
-            ts = _parse_ical_dt(value, params)
+            ts = _parse_ical_dt(value, params, default_tz=default_tz)
             if ts is not None:
                 current["recurrence_ts"] = ts
+        elif name == "RRULE":
+            current["rrule"] = value.strip()
+        elif name == "EXDATE":
+            for part in value.split(","):
+                ts = _parse_ical_dt(part, params, default_tz=default_tz)
+                if ts is not None:
+                    current.setdefault("exdates", []).append(ts)
         elif name in ("DTSTAMP", "LAST-MODIFIED", "DTSTART", "DTEND"):
-            ts = _parse_ical_dt(value, params)
+            tz_for_field = (
+                default_tz if name in ("DTSTART", "DTEND") else timezone.utc
+            )
+            ts = _parse_ical_dt(value, params, default_tz=tz_for_field)
             if ts is not None:
                 current[name.lower().replace("-", "_")] = ts
+                if name == "DTSTART" and "T" not in value.strip():
+                    current["all_day"] = True
     for event in events:
         # LAST-MODIFIED is the change signal when the server provides
         # it. DTSTAMP is only a fallback: some servers regenerate it
@@ -195,9 +315,26 @@ class CalendarAdapter(SourceAdapter):
         self.username = settings.get("username", "")
         self.password_env = settings.get(
             "password_env", "PROACTIVITY_CALDAV_PASSWORD")
+        # Optional IANA zone for floating / VALUE=DATE events; empty
+        # uses the host's local timezone (issue #34).
+        tz_raw = settings.get("timezone")
+        if isinstance(tz_raw, tzinfo):
+            self._tz: Optional[tzinfo] = tz_raw
+        elif isinstance(tz_raw, str) and tz_raw.strip():
+            try:
+                self._tz = ZoneInfo(tz_raw.strip())
+            except Exception:
+                self._tz = None
+        else:
+            self._tz = None
         # Test seam: callable(url, body, headers) -> response text.
         self._request = settings.get("_request")
         self._fetch_cache: Optional[tuple[float, list]] = None
+
+    def _effective_tz(self) -> tzinfo:
+        if self._tz is not None:
+            return self._tz
+        return datetime.now().astimezone().tzinfo
 
     def _report(self, start: datetime, end: datetime) -> str:
         fmt = "%Y%m%dT%H%M%SZ"
@@ -234,9 +371,10 @@ class CalendarAdapter(SourceAdapter):
         except ET.ParseError as exc:
             raise SourceUnavailable(
                 f"CalDAV response was not XML: {exc}") from exc
+        tz = self._effective_tz()
         for elem in root.iter():
             if elem.tag.endswith("calendar-data") and elem.text:
-                events.extend(parse_vevents(elem.text))
+                events.extend(parse_vevents(elem.text, default_tz=tz))
         return events
 
     def _fetch_window_events(self) -> list[dict]:
@@ -297,8 +435,89 @@ class CalendarAdapter(SourceAdapter):
             for event in matches:
                 if event.get("recurrence_id") == recurrence:
                     return self._to_item(event)
+            # Check whether a recurring master generates this occurrence
+            # (issue #34: look-ahead verifies expanded RRULE instances).
+            occ_ts = _parse_ical_dt(recurrence)
+            if occ_ts is not None:
+                overridden = {
+                    e.get("recurrence_ts") for e in matches
+                    if e.get("recurrence_ts") is not None
+                }
+                for event in matches:
+                    if event.get("rrule") and not event.get("recurrence_id"):
+                        expanded = _expand_rrule(
+                            event, occ_ts - 1.0, occ_ts + 1.0)
+                        if any(abs(t - occ_ts) < 1.0 for t in expanded) \
+                                and occ_ts not in overridden:
+                            return self._occurrence_item(
+                                event, occ_ts, recurrence)
             return None
         for event in matches:
             if not event.get("recurrence_id"):
                 return self._to_item(event)
         return self._to_item(matches[0])
+
+    def _occurrence_item(self, master: dict, occ_ts: float,
+                         rec_id: str) -> Item:
+        duration = 0.0
+        if master.get("dtstart") is not None and master.get("dtend") is not None:
+            duration = max(0.0, float(master["dtend"]) - float(master["dtstart"]))
+        ends_at = (occ_ts + duration) if master.get("dtend") is not None else None
+        return Item(
+            source=self.name,
+            source_id=f"{master['uid']}#{rec_id}",
+            timestamp=float(master["changed_ts"]),
+            kind="event",
+            payload={
+                "summary": master.get("summary", ""),
+                "description": master.get("description", ""),
+                "starts_at": occ_ts,
+                "ends_at": ends_at,
+            },
+        )
+
+    def upcoming(self, window_start: float, window_end: float) -> list[Item]:
+        """Events starting within [window_start, window_end], including
+        RECURRENCE-ID overrides and expanded RRULE instances (issue #34)."""
+        self._fetch_cache = None
+        start = datetime.fromtimestamp(window_start, tz=timezone.utc) - timedelta(days=1)
+        end = datetime.fromtimestamp(window_end, tz=timezone.utc) + timedelta(days=1)
+        events = self._query_events(start, end)
+        overrides_by_uid: dict[str, set[float]] = {}
+        for e in events:
+            if e.get("recurrence_ts") is not None:
+                overrides_by_uid.setdefault(e["uid"], set()).add(
+                    float(e["recurrence_ts"]))
+        items: list[Item] = []
+        seen_ids: set[str] = set()
+        for e in events:
+            if e.get("rrule") and not e.get("recurrence_id"):
+                overridden = overrides_by_uid.get(e["uid"], set())
+                span = 86400.0 if e.get("all_day") else 0.0
+                for occ_ts in _expand_rrule(
+                        e, window_start - span, window_end):
+                    if occ_ts in overridden:
+                        continue
+                    occ_end = occ_ts + span
+                    if occ_end < window_start or occ_ts > window_end:
+                        continue
+                    rec_id = _occ_id_from_ts(occ_ts)
+                    item = self._occurrence_item(e, occ_ts, rec_id)
+                    if item.source_id not in seen_ids:
+                        seen_ids.add(item.source_id)
+                        items.append(item)
+            else:
+                dtstart = e.get("dtstart")
+                if dtstart is None:
+                    continue
+                if e.get("all_day"):
+                    dtend = e.get("dtend") or (dtstart + 86400.0)
+                    overlaps = dtend >= window_start and dtstart <= window_end
+                else:
+                    overlaps = window_start <= dtstart <= window_end
+                if overlaps:
+                    item = self._to_item(e)
+                    if item.source_id not in seen_ids:
+                        seen_ids.add(item.source_id)
+                        items.append(item)
+        return items

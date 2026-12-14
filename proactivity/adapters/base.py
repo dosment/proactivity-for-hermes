@@ -76,3 +76,10 @@ class SourceAdapter:
         when in doubt they should raise SourceUnavailable instead.
         """
         raise NotImplementedError
+
+    def upcoming(self, window_start: float, window_end: float) -> list[Item]:
+        """Optional look-ahead: return items starting or due inside
+        [window_start, window_end], even when unchanged since the
+        watermark (issue #34). Defaults to empty for sources without a
+        scheduled time (such as email)."""
+        return []

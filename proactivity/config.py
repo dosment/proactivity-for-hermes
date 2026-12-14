@@ -24,8 +24,10 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _ROUTES = ("chat", "channel", "both")
@@ -66,6 +68,21 @@ class Config:
     dry_run: bool = False
     # How many looks re-verify a held candidate before it expires.
     held_max_attempts: int = 3
+    # Look-ahead hours per scheduled window (issue #34).
+    lookahead_hours: dict = field(default_factory=lambda: {
+        "morning": 36.0,
+        "afternoon": 0.0,
+        "evening": 30.0,
+    })
+    # Optional IANA timezone (e.g. "America/Chicago") for date-only and
+    # floating look-ahead times. Empty falls back to the system local tz.
+    timezone: str = ""
+    # Urgent lane settings (issue #35): off by default.
+    urgent: dict = field(default_factory=lambda: {
+        "enabled": False,
+        "interval_minutes": 15,
+        "override_quiet_hours": False,
+    })
     # Per-adapter settings, keyed by adapter name. See adapters/.
     adapters: dict = field(default_factory=dict)
     # Set when config.json had a problem that was defaulted over.
@@ -82,6 +99,15 @@ class Config:
     @property
     def tasks_path(self) -> Path:
         return self.data_dir / "tasks.json"
+
+    def resolve_timezone(self) -> tzinfo:
+        """Return the configured ZoneInfo or the host's current local tz."""
+        if self.timezone:
+            try:
+                return ZoneInfo(self.timezone)
+            except Exception:
+                pass
+        return datetime.now().astimezone().tzinfo
 
     @classmethod
     def load(cls, data_dir: Path | None = None,
@@ -141,6 +167,41 @@ class Config:
             except (TypeError, ValueError):
                 errors.append("held_max_attempts is not a number; "
                               "keeping the default")
+        if "lookahead_hours" in raw and isinstance(raw["lookahead_hours"], dict):
+            for window, hours in raw["lookahead_hours"].items():
+                try:
+                    self.lookahead_hours[str(window)] = max(0.0, float(hours))
+                except (TypeError, ValueError):
+                    errors.append(
+                        f"lookahead_hours.{window} is not a number; "
+                        "keeping the default")
+        if "timezone" in raw:
+            tz_val = str(raw["timezone"] or "").strip()
+            if not tz_val:
+                self.timezone = ""
+            else:
+                try:
+                    ZoneInfo(tz_val)
+                    self.timezone = tz_val
+                except Exception:
+                    errors.append(
+                        f"timezone is not a valid IANA zone: {tz_val!r}; "
+                        "falling back to system timezone")
+        if "urgent" in raw and isinstance(raw["urgent"], dict):
+            u = raw["urgent"]
+            if "enabled" in u:
+                self.urgent["enabled"] = bool(u["enabled"])
+            if "interval_minutes" in u:
+                try:
+                    self.urgent["interval_minutes"] = max(
+                        1, min(59, int(u["interval_minutes"])))
+                except (TypeError, ValueError):
+                    errors.append(
+                        "urgent.interval_minutes is not a number; "
+                        "keeping the default")
+            if "override_quiet_hours" in u:
+                self.urgent["override_quiet_hours"] = bool(
+                    u["override_quiet_hours"])
         if "adapters" in raw and isinstance(raw["adapters"], dict):
             self.adapters = dict(raw["adapters"])
 

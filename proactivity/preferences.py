@@ -22,7 +22,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
@@ -30,14 +30,24 @@ from .gates import normalize_category
 
 SECTION_TELL = "Tell me about"
 SECTION_NEVER = "Never tell me about"
+SECTION_GOALS = "Goals"
+SECTION_ARCHIVED_GOALS = "Archived goals"
 SECTION_WINDOWS = "Delivery windows"
+SECTION_SETTINGS = "Settings"
 SECTION_PERMITS = "Permits"
 SECTION_PAUSED = "Paused until"
+
+VALID_LEVELS = ("off", "low", "normal", "high")
+_QUIET_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)\s*-\s*([01]\d|2[0-3]):([0-5]\d)$")
+_GOAL_DATE_RE = re.compile(r"(?:,\s*|\s+)(\d{4}-\d{2}-\d{2})\s*$")
 
 _KNOWN = {
     SECTION_TELL.lower(): SECTION_TELL,
     SECTION_NEVER.lower(): SECTION_NEVER,
+    SECTION_GOALS.lower(): SECTION_GOALS,
+    SECTION_ARCHIVED_GOALS.lower(): SECTION_ARCHIVED_GOALS,
     SECTION_WINDOWS.lower(): SECTION_WINDOWS,
+    SECTION_SETTINGS.lower(): SECTION_SETTINGS,
     SECTION_PERMITS.lower(): SECTION_PERMITS,
     SECTION_PAUSED.lower(): SECTION_PAUSED,
 }
@@ -48,7 +58,13 @@ DEFAULT_TEXT = """# Proactivity preferences
 
 ## Never tell me about
 
+## Goals
+
 ## Delivery windows
+
+## Settings
+
+- level: normal
 
 ## Permits
 
@@ -56,13 +72,41 @@ DEFAULT_TEXT = """# Proactivity preferences
 """
 
 
+def parse_goal_target_date(goal: str) -> Optional[date]:
+    """Extract an optional trailing ISO target date (YYYY-MM-DD) from a
+    goal string such as 'Spartan 10K, 2027-05-15' (issue #37)."""
+    m = _GOAL_DATE_RE.search(goal.strip())
+    if not m:
+        return None
+    try:
+        return date.fromisoformat(m.group(1))
+    except ValueError:
+        return None
+
+
+def _normalize_quiet_hours(raw: str) -> Optional[str]:
+    val = (raw or "").strip()
+    if not val or val.lower() in ("off", "none", "clear"):
+        return None
+    m = _QUIET_RE.match(val)
+    if not m:
+        raise ValueError(
+            f"quiet_hours must be HH:MM-HH:MM (24-hour), got {raw!r}")
+    return f"{m.group(1)}:{m.group(2)}-{m.group(3)}:{m.group(4)}"
+
+
 @dataclass
 class Preferences:
     tell_about: list = field(default_factory=list)
     never_about: list = field(default_factory=list)
+    goals: list = field(default_factory=list)
+    archived_goals: list = field(default_factory=list)
     windows: list = field(default_factory=list)
     permits: set = field(default_factory=set)
     paused_until: Optional[str] = None  # ISO date, e.g. "2026-12-21"
+    # Structured volume dial and quiet hours (issue #36).
+    level: str = "normal"               # off | low | normal | high
+    quiet_hours: Optional[str] = None   # e.g. "21:00-06:30" (local tz)
     # Hand-written content the parser does not manage: prose notes
     # under known sections, and (heading, lines) for unknown sections.
     # Both are written back verbatim by render().
@@ -71,17 +115,8 @@ class Preferences:
 
     # -- matching ---------------------------------------------------------
 
-    def is_blocked(self, text: str) -> bool:
-        """True when `text` matches a Never tell me about entry.
-
-        Matching is on word boundaries (issue #10): a never-entry of
-        "art" blocks "the art show" but not "Party starts at 7". The
-        boundary is a lookaround applied only where the needle's edge
-        character is a word character: a plain \\b on both ends can
-        never match needles that start or end with punctuation
-        ("C++", "#crypto", "@spam.com"), because there is no word
-        boundary between two non-word characters.
-        """
+    def blocked_by(self, text: str) -> Optional[str]:
+        """Return the matching Never tell me about entry, or None."""
         low = text.lower()
         for entry in self.never_about:
             needle = entry.strip().lower()
@@ -92,10 +127,16 @@ class Preferences:
             suffix = r"(?!\w)" if (needle[-1].isalnum()
                                    or needle[-1] == "_") else ""
             if re.search(prefix + re.escape(needle) + suffix, low):
-                return True
-        return False
+                return entry
+        return None
+
+    def is_blocked(self, text: str) -> bool:
+        """True when `text` matches a Never tell me about entry."""
+        return self.blocked_by(text) is not None
 
     def is_paused(self, today: Optional[date] = None) -> bool:
+        if self.level == "off":
+            return True
         if not self.paused_until:
             return False
         today = today or date.today()
@@ -103,6 +144,40 @@ class Preferences:
             return date.fromisoformat(self.paused_until) >= today
         except ValueError:
             return False
+
+    def is_quiet(self, now: Optional[datetime] = None) -> bool:
+        """True when local time falls inside configured quiet_hours
+        (issue #36). Handles overnight spans like 21:00-06:30."""
+        if not self.quiet_hours:
+            return False
+        m = _QUIET_RE.match(self.quiet_hours.strip())
+        if not m:
+            return False
+        start_m = int(m.group(1)) * 60 + int(m.group(2))
+        end_m = int(m.group(3)) * 60 + int(m.group(4))
+        if start_m == end_m:
+            return False
+        now = now or datetime.now()
+        cur_m = now.hour * 60 + now.minute
+        if start_m < end_m:
+            return start_m <= cur_m < end_m
+        return cur_m >= start_m or cur_m < end_m
+
+    def archive_expired_goals(self, today: Optional[date] = None) -> list[str]:
+        """Move goals past their target date into archived_goals (issue #37)."""
+        today = today or date.today()
+        active: list[str] = []
+        moved: list[str] = []
+        for g in self.goals:
+            target = parse_goal_target_date(g)
+            if target is not None and target < today:
+                moved.append(g)
+                if g not in self.archived_goals:
+                    self.archived_goals.append(g)
+            else:
+                active.append(g)
+        self.goals = active
+        return moved
 
     # -- rendering ----------------------------------------------------------
 
@@ -115,12 +190,19 @@ class Preferences:
             extra = "".join(f"{line}\n" for line in notes)
             return f"## {name}\n\n{body}{extra}\n"
 
+        settings_lines = [f"level: {self.level}"]
+        if self.quiet_hours:
+            settings_lines.append(f"quiet_hours: {self.quiet_hours}")
         paused = f"{self.paused_until}\n" if self.paused_until else ""
         out = (
             "# Proactivity preferences\n\n"
             + section(SECTION_TELL, bullets(self.tell_about))
             + section(SECTION_NEVER, bullets(self.never_about))
+            + section(SECTION_GOALS, bullets(self.goals))
+            + (section(SECTION_ARCHIVED_GOALS, bullets(self.archived_goals))
+               if self.archived_goals else "")
             + section(SECTION_WINDOWS, bullets(self.windows))
+            + section(SECTION_SETTINGS, bullets(settings_lines))
             + section(SECTION_PERMITS, bullets(sorted(self.permits)))
             + section(SECTION_PAUSED, paused)
         )
@@ -160,6 +242,21 @@ def parse_preferences(text: str) -> Preferences:
                 prefs.paused_until = line.lstrip("-* ").strip()
             continue
         bullet = _BULLET.match(line)
+        kv_candidate = bullet.group(1).strip() if bullet else line
+        if section in (SECTION_SETTINGS, SECTION_WINDOWS) \
+                and ":" in kv_candidate:
+            k, _, v = kv_candidate.partition(":")
+            k_low = k.strip().lower()
+            v_str = v.strip()
+            if k_low == "level" and v_str.lower() in VALID_LEVELS:
+                prefs.level = v_str.lower()
+                continue
+            if k_low == "quiet_hours":
+                try:
+                    prefs.quiet_hours = _normalize_quiet_hours(v_str)
+                except ValueError:
+                    pass
+                continue
         if bullet:
             entry = bullet.group(1).strip()
             if not entry:
@@ -168,10 +265,16 @@ def parse_preferences(text: str) -> Preferences:
                 prefs.tell_about.append(entry)
             elif section == SECTION_NEVER:
                 prefs.never_about.append(entry)
+            elif section == SECTION_GOALS:
+                prefs.goals.append(entry)
+            elif section == SECTION_ARCHIVED_GOALS:
+                prefs.archived_goals.append(entry)
             elif section == SECTION_WINDOWS:
                 prefs.windows.append(entry)
             elif section == SECTION_PERMITS:
                 prefs.permits.add(entry)
+            elif section == SECTION_SETTINGS:
+                prefs.notes.setdefault(section, []).append(raw.rstrip())
         else:
             # Prose under a known section: keep it, do not manage it.
             prefs.notes.setdefault(section, []).append(raw.rstrip())
@@ -184,11 +287,14 @@ class PreferencesFile:
     def __init__(self, path: Path):
         self.path = path
 
-    def load(self) -> Preferences:
+    def load(self, today: Optional[date] = None) -> Preferences:
         if not self.path.exists():
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(DEFAULT_TEXT, encoding="utf-8")
-        return parse_preferences(self.path.read_text(encoding="utf-8"))
+        prefs = parse_preferences(self.path.read_text(encoding="utf-8"))
+        if prefs.archive_expired_goals(today=today):
+            self.save(prefs)
+        return prefs
 
     def save(self, prefs: Preferences) -> None:
         """Write atomically: a crash mid-save never truncates the
@@ -259,6 +365,35 @@ class PreferencesFile:
             need_value()
             if value in prefs.windows:
                 prefs.windows.remove(value)
+        elif action == "add_goal":
+            need_value()
+            if value not in prefs.goals:
+                prefs.goals.append(value)
+        elif action == "remove_goal":
+            need_value()
+            low = value.lower()
+            prefs.goals = [
+                g for g in prefs.goals
+                if g.lower() != low
+                and g.split(",", 1)[0].strip().lower() != low
+            ]
+        elif action == "set_level":
+            need_value()
+            lvl = value.lower()
+            if lvl not in VALID_LEVELS:
+                raise ValueError(
+                    f"level must be one of {VALID_LEVELS}, got {value!r}")
+            prefs.level = lvl
+        elif action == "more":
+            idx = VALID_LEVELS.index(prefs.level) \
+                if prefs.level in VALID_LEVELS else 2
+            prefs.level = VALID_LEVELS[min(len(VALID_LEVELS) - 1, idx + 1)]
+        elif action == "less":
+            idx = VALID_LEVELS.index(prefs.level) \
+                if prefs.level in VALID_LEVELS else 2
+            prefs.level = VALID_LEVELS[max(0, idx - 1)]
+        elif action == "set_quiet_hours":
+            prefs.quiet_hours = _normalize_quiet_hours(value)
         elif action == "pause_until":
             need_value()
             try:
@@ -270,6 +405,8 @@ class PreferencesFile:
             prefs.paused_until = value
         elif action == "resume":
             prefs.paused_until = None
+            if prefs.level == "off":
+                prefs.level = "normal"
         else:
             raise ValueError(f"unknown preferences action: {action}")
         self.save(prefs)
