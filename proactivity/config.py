@@ -57,6 +57,10 @@ class Config:
         "afternoon": "13:00",
         "evening": "19:00",
     })
+    # Optional day rules per window (issue #59): window -> sorted list
+    # of day numbers, 0=Sunday .. 6=Saturday (cron numbering). A window
+    # missing from this dict runs every day.
+    look_days: dict = field(default_factory=dict)
     # Minutes after a session ends before its look-back becomes due.
     idle_delay_minutes: int = 30
     # Delivery route: "chat", "channel", or "both".
@@ -135,9 +139,25 @@ class Config:
 
     def _apply(self, raw: dict, errors: list[str]) -> None:
         if "look_times" in raw and isinstance(raw["look_times"], dict):
-            for window, hhmm in raw["look_times"].items():
+            for window, spec in raw["look_times"].items():
+                # Issue #59: "HH:MM" (daily) or {"time": "HH:MM",
+                # "days": ["mon", ...] | "weekdays" | "weekends"}.
+                hhmm, days = spec, None
+                if isinstance(spec, dict):
+                    hhmm = spec.get("time")
+                    if "days" in spec:
+                        try:
+                            days = parse_days(spec["days"])
+                        except ValueError as exc:
+                            errors.append(
+                                f"look_times.{window}.days: {exc}; "
+                                "running every day")
                 if isinstance(hhmm, str) and _TIME_RE.match(hhmm):
                     self.look_times[window] = hhmm
+                    if days is not None and len(days) < 7:
+                        self.look_days[window] = days
+                    else:
+                        self.look_days.pop(window, None)
                 else:
                     errors.append(
                         f"look_times.{window} is not a valid HH:MM "
@@ -202,13 +222,131 @@ class Config:
             if "override_quiet_hours" in u:
                 self.urgent["override_quiet_hours"] = bool(
                     u["override_quiet_hours"])
+            if "days" in u:
+                try:
+                    self.urgent["days"] = parse_days(u["days"])
+                except ValueError as exc:
+                    errors.append(f"urgent.days: {exc}; using the "
+                                  "scheduled looks' days")
         if "adapters" in raw and isinstance(raw["adapters"], dict):
             self.adapters = dict(raw["adapters"])
 
 
-def cron_expression(hhmm: str) -> str:
-    """Convert a local "HH:MM" time into a daily cron expression."""
+    def urgent_days(self) -> Optional[list[int]]:
+        """Days the urgent lane may run (issue #59): urgent.days when
+        set, else the union of the scheduled looks' days. None means
+        every day."""
+        explicit = self.urgent.get("days")
+        if explicit is not None:
+            return list(explicit) if len(explicit) < 7 else None
+        union: set[int] = set()
+        for window in self.look_times:
+            days = self.look_days.get(window)
+            if days is None:
+                return None
+            union.update(days)
+        return sorted(union) if union and len(union) < 7 else None
+
+    def days_for(self, window: str) -> Optional[list[int]]:
+        if window == "urgent":
+            return self.urgent_days()
+        if window == "lookback":
+            return None
+        return self.look_days.get(window)
+
+
+DAY_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+_DAY_LOOKUP = {name: i for i, names in enumerate((
+    ("sun", "sunday"), ("mon", "monday"), ("tue", "tues", "tuesday"),
+    ("wed", "weds", "wednesday"), ("thu", "thur", "thurs", "thursday"),
+    ("fri", "friday"), ("sat", "saturday"))) for name in names}
+_DAY_ALIASES = {
+    "weekdays": [1, 2, 3, 4, 5],
+    "weekends": [0, 6],
+    "daily": list(range(7)),
+    "everyday": list(range(7)),
+}
+
+
+def parse_days(raw) -> list[int]:
+    """Day rules to sorted cron day numbers (0=Sunday). Accepts a list
+    of names ("mon", "Tuesday"), numbers 0-6, or "weekdays" /
+    "weekends" / "daily"."""
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        if key in _DAY_ALIASES:
+            return list(_DAY_ALIASES[key])
+        raw = [p for p in re.split(r"[,\s]+", key) if p]
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError(f"days must be a non-empty list, got {raw!r}")
+    out: set[int] = set()
+    for entry in raw:
+        if isinstance(entry, bool):
+            raise ValueError(f"unknown day {entry!r}")
+        if isinstance(entry, int) and 0 <= entry <= 6:
+            out.add(entry)
+            continue
+        name = str(entry).strip().lower()
+        if name not in _DAY_LOOKUP:
+            raise ValueError(f"unknown day {entry!r}")
+        out.add(_DAY_LOOKUP[name])
+    return sorted(out)
+
+
+def cron_days(days: Optional[list[int]]) -> str:
+    """Canonical numeric cron day-of-week field: "*", "1-5", "0,6"."""
+    if not days or len(set(days)) >= 7:
+        return "*"
+    days = sorted(set(days))
+    parts: list[str] = []
+    start = prev = days[0]
+    for d in days[1:] + [None]:
+        if d is not None and d == prev + 1:
+            prev = d
+            continue
+        parts.append(str(start) if start == prev
+                     else (f"{start}-{prev}" if prev - start >= 2
+                           else f"{start},{prev}"))
+        if d is not None:
+            start = prev = d
+    return ",".join(parts)
+
+
+def cron_expression(hhmm: str, days: Optional[list[int]] = None) -> str:
+    """Convert a local "HH:MM" time (and optional day rule) into a cron
+    expression with Hermes's numeric day field (0=Sunday)."""
     if not isinstance(hhmm, str) or not _TIME_RE.match(hhmm):
         raise ValueError(f"invalid look time: {hhmm!r} (want HH:MM)")
     hour, minute = hhmm.split(":")
-    return f"{int(minute)} {int(hour)} * * *"
+    return f"{int(minute)} {int(hour)} * * {cron_days(days)}"
+
+
+def longest_gap(look_times: dict, look_days: dict
+                ) -> Optional[dict[str, Any]]:
+    """Longest stretch between scheduled looks across the week, with
+    wrap-around (issue #59). Returns {"from", "to", "hours"} or None
+    when nothing is scheduled."""
+    slots: list[int] = []  # minutes from Sunday 00:00
+    for window, hhmm in look_times.items():
+        if not isinstance(hhmm, str) or not _TIME_RE.match(hhmm):
+            continue
+        h, m = (int(x) for x in hhmm.split(":"))
+        for d in look_days.get(window) or range(7):
+            slots.append(d * 1440 + h * 60 + m)
+    slots = sorted(set(slots))
+    if not slots:
+        return None
+    week = 7 * 1440
+    best = (-1, 0, 0)
+    for i, start in enumerate(slots):
+        end = slots[(i + 1) % len(slots)]
+        gap = (end - start) % week or week
+        if gap > best[0]:
+            best = (gap, start, end)
+
+    def label(mins: int) -> str:
+        d, rem = divmod(mins, 1440)
+        return f"{DAY_NAMES[d].title()} {rem // 60:02d}:{rem % 60:02d}"
+    gap, start, end = best
+    return {"from": label(start), "to": label(end),
+            "hours": round(gap / 60.0, 1)}

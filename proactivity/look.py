@@ -142,6 +142,7 @@ class LookReport:
     window: str
     paused: bool = False
     deferred_quiet_hours: bool = False
+    deferred_day_rule: bool = False   # outside the window's days (#59)
     items_briefed: int = 0
     upcoming_briefed: int = 0
     candidates: int = 0
@@ -201,6 +202,7 @@ class LookReport:
             "follow_up_brief_id": self.follow_up_brief_id,
             "paused": self.paused,
             "deferred_quiet_hours": self.deferred_quiet_hours,
+            "deferred_day_rule": self.deferred_day_rule,
             "items_briefed": self.items_briefed,
             "upcoming_briefed": self.upcoming_briefed,
             "candidates": self.candidates,
@@ -245,8 +247,11 @@ class LookEngine:
                  now_fn: Optional[Callable[[], datetime]] = None,
                  tz=None,
                  artifacts_dir: Optional[Path] = None,
-                 prefs_file=None):
+                 prefs_file=None,
+                 day_rules: Optional[dict] = None):
         self.state = state
+        # window -> allowed cron day numbers (0=Sunday); issue #59.
+        self.day_rules = dict(day_rules or {})
         # PROACTIVITY.md writer for auto-tune (issue #54). Without one
         # the engine never changes preferences on its own.
         self.prefs_file = prefs_file
@@ -267,6 +272,31 @@ class LookEngine:
         # window -> brief_id, a convenience so submit can find the
         # persisted brief when the caller does not pass the id.
         self._window_briefs: dict[str, str] = {}
+
+    def _day_excluded(self, window: str) -> bool:
+        """True when today (in the configured timezone) is outside the
+        window's day rule (issue #59). Enforced in code as well as in
+        the cron schedule, so manual runs and manifest-only installs
+        skip excluded days too. Nothing is consumed: items wait for the
+        next allowed look and watermarks stay put."""
+        days = self.day_rules.get(window)
+        if not days or len(days) >= 7:
+            return False
+        tz = self._display_tz()
+        now = self._now_fn()
+        if tz is not None:
+            if now.tzinfo is not None:
+                now = now.astimezone(tz)
+            elif self._now_fn is datetime.now:
+                now = datetime.now(tz)
+        cron_day = (now.weekday() + 1) % 7  # 0=Sunday, like cron
+        return cron_day not in days
+
+    def _log_day_skip(self, window: str) -> None:
+        # Logged at the deferral sites, never in a dry run (issue #11).
+        if not self.router.dry_run:
+            self.state.log("info", "look_skipped_day_rule",
+                           f"window={window}")
 
     def _is_quiet_for(self, window: str) -> bool:
         if window == "urgent" and self.urgent_overrides_quiet_hours:
@@ -715,6 +745,10 @@ class LookEngine:
         if self.preferences.is_paused():
             return {"window": window, "paused": True, "items": [],
                     "changed": [], "upcoming": []}
+        if self._day_excluded(window):
+            self._log_day_skip(window)
+            return {"window": window, "paused": True, "day_rule": True,
+                    "items": [], "changed": [], "upcoming": []}
         if self._is_quiet_for(window):
             self.state.log("info", "look_deferred_quiet_hours",
                            f"window={window}")
@@ -953,6 +987,11 @@ class LookEngine:
 
         # Issue #36: enforce quiet hours in code. Deferring here consumes
         # nothing so items stay ready for the next look outside quiet hours.
+        if self._day_excluded(window):
+            self._log_day_skip(window)
+            report.paused = True
+            report.deferred_day_rule = True
+            return report
         if self._is_quiet_for(window):
             report.paused = True
             report.deferred_quiet_hours = True
@@ -1562,6 +1601,10 @@ class LookEngine:
         if self.preferences.is_paused():
             self.state.log("info", "look_skipped_paused", f"window={window}")
             return LookReport(window=window, paused=True)
+        if self._day_excluded(window):
+            self._log_day_skip(window)
+            return LookReport(window=window, paused=True,
+                              deferred_day_rule=True)
         if self._is_quiet_for(window):
             self.state.log("info", "look_deferred_quiet_hours",
                            f"window={window}")
@@ -1610,6 +1653,10 @@ class LookEngine:
                            f"window={window}")
             return LookReport(window=window, paused=True,
                               brief_id=brief_id)
+        if self._day_excluded(window):
+            self._log_day_skip(window)
+            return LookReport(window=window, paused=True,
+                              deferred_day_rule=True, brief_id=brief_id)
         if self._is_quiet_for(window):
             self.state.log("info", "look_deferred_quiet_hours",
                            f"window={window}")
