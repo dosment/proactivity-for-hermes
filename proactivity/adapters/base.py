@@ -30,8 +30,16 @@ class Item:
     kind: str            # e.g. "task", "event", "message"
     payload: dict = field(default_factory=dict)
 
+    # Display-only identity fields added for people context (issue
+    # #58). They are left out of the hash so adding them never makes an
+    # existing item look changed (which would re-brief it or expire a
+    # parked decision resting on it).
+    HASH_EXCLUDE = frozenset({"owner_id", "owner_name", "mentions"})
+
     def content_hash(self) -> str:
-        canonical = json.dumps(self.payload, sort_keys=True, default=str)
+        hashed = {k: v for k, v in self.payload.items()
+                  if k not in self.HASH_EXCLUDE}
+        canonical = json.dumps(hashed, sort_keys=True, default=str)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     @property

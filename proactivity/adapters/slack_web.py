@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -280,6 +281,14 @@ class SlackAdapter(SourceAdapter):
         }
         if effective_thread:
             payload["thread_ts"] = effective_thread
+        # Issue #58: resolve <@U...> mentions so the judge can match
+        # them against People notes. Stored beside the text (not in
+        # it), so the content hash is unchanged.
+        mention_ids = re.findall(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>",
+                                 payload["text"])
+        if mention_ids:
+            payload["mentions"] = [self._resolve_user_name(uid)
+                                   for uid in dict.fromkeys(mention_ids)]
         return Item(
             source=self.name,
             source_id=source_id,

@@ -77,6 +77,13 @@ The submit report is not just a receipt:
 - **Recent feedback (`brief["recent_feedback"]`):** Respect recent
   `not_useful` and `handled` reactions; avoid raising similar low-value
   items again.
+- **People (`brief["preferences"]["people"]`):** the user's own notes
+  on who matters ("Jordan: my boss, his asks jump the queue"). Match them
+  against `user_name`, `owner_name`, `mentions` and `from` on items, and
+  use them to rank and phrase ("Jordan asked..."), never as evidence: a
+  People note is context, not a source fact, and cannot be cited. At
+  `low`, the plugin also ranks items from or about a listed person
+  first within the same tier.
 - **Cross-source duplicates:** an item carrying `possible_duplicate_of`
   probably describes the same event as the listed items from another
   source (a HubSpot task and the Slack thread about it). Merge them into
@@ -222,7 +229,10 @@ run a 10K by May 2027", or "you can do Y without asking", call
 `add_window`, `remove_window`, `set_level`, `more`, `less`,
 `set_quiet_hours`, `pause_until`, `resume`). `pause_until` takes an ISO
 date (YYYY-MM-DD); convert "Monday" to the actual date yourself.
-"Less of X" (fewer, not never) is `add_less`; "tune yourself less" or
+"Jordan is my boss" or "Morgan handles Portal access" is `add_person`
+with `Name: note` (one line per person; a new note replaces the old);
+"forget Morgan" is `remove_person`. "Less of X" (fewer, not never) is
+`add_less`; "tune yourself less" or
 "ask me before changing my preferences" is `set_auto_tune` with `ask`
 or `off`.
 
