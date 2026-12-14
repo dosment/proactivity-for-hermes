@@ -468,9 +468,9 @@ class PluginRuntime:
         lifecycle review (issue #56).
         """
         check = check_pending_evidence(self.adapters, self.state, entry)
-        # "completed" alone does not block an explicit approval: the
-        # content is unchanged and the user is deciding with it in view.
-        if check.status in ("ok", "completed"):
+        # A completed item blocks approval too: acting on work that was
+        # finished after the decision was parked is acting on stale facts.
+        if check.status == "ok":
             return None
         return check.detail
 
@@ -728,6 +728,7 @@ class PluginRuntime:
                 "reminded_ids": entry.get("reminded_ids", []),
                 "expired_ids": entry.get("expired_ids", []),
                 "health_notices": entry.get("health_notices", []),
+                "coverage_notes": entry.get("coverage_notes", []),
             }
             timeline.append(item)
             parts = []
@@ -756,6 +757,9 @@ class PluginRuntime:
                 parts.append("source health: " + "; ".join(
                     h.removeprefix("Source health: ")
                     for h in item["health_notices"]))
+            if item["coverage_notes"]:
+                parts.append("coverage note sent for: " + ", ".join(
+                    item["coverage_notes"]))
             counts = []
             if item["dropped"]:
                 counts.append(f"{item['dropped']} dropped")

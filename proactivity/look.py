@@ -671,7 +671,7 @@ class LookEngine:
             u for u in upcoming_list
             if u["source"] + ":" + u["source_id"] not in
             {c["source"] + ":" + c["source_id"] for c in changed_list}
-        ], delivered=recent, now=now)
+        ], delivered=recent)
         brief = {
             "window": window,
             "items": changed_list,
@@ -1022,11 +1022,12 @@ class LookEngine:
             passed_now = [vc for vc in passed_now if id(vc) in kept_ids]
             held_passed = [vc for vc in held_passed if id(vc) in kept_ids]
             report.merged = merges
-            for m in merges:
-                self.state.log(
-                    "info", "candidates_merged",
-                    f"window={window}: kept {m['kept']!r}, merged "
-                    f"{m['dropped']!r} ({', '.join(m['sources'])})")
+            if not dry:  # a dry run changes no state (issue #11)
+                for m in merges:
+                    self.state.log(
+                        "info", "candidates_merged",
+                        f"window={window}: kept {m['kept']!r}, merged "
+                        f"{m['dropped']!r} ({', '.join(m['sources'])})")
 
         # Issue #36: enforce volume dial in code (low level drops pure
         # info without action/deadline, ranks decisions and deadlines
@@ -1064,9 +1065,27 @@ class LookEngine:
         expiries: list[dict] = []
         if window not in ("urgent", "lookback"):
             reminders, expiries = self._review_pending()
+        # A candidate this look re-delivers already re-raises its parked
+        # row, so its reminder is dropped before it can take a cap slot.
+        redelivered: set[int] = set()
+        for vc in surviving:
+            c = vc.candidate
+            if c.action:
+                row = self.state.find_pending(
+                    normalize_category(c.action.get("category", "")),
+                    c.summary, c.action)
+                if row is not None:
+                    redelivered.add(int(row["id"]))
+        reminders = sorted(
+            (r for r in reminders if r["entry"]["id"] not in redelivered),
+            key=lambda r: r["deadline"])
         low_cap = LOW_LEVEL_CAP
         if self.preferences.level == "low":
-            reminders = reminders[:LOW_LEVEL_CAP]
+            # Soonest deadlines first; when the look has new work, at
+            # least one slot stays free for it so reminders never
+            # starve a fresh decision or an imminent deadline.
+            reserve = 1 if surviving else 0
+            reminders = reminders[:LOW_LEVEL_CAP - reserve]
             low_cap = LOW_LEVEL_CAP - len(reminders)
         if self.preferences.level == "low":
             permits_preview = PermissionsGate(
@@ -1466,6 +1485,7 @@ class LookEngine:
             "merged": list(report.merged),
             "tune": report.tune,
             "deprioritized": report.deprioritized,
+            "coverage_notes": list(report.coverage_notes),
             "reminded_ids": list(report.reminded),
             "expired_ids": list(report.expired),
         })
