@@ -41,17 +41,34 @@ HEADER = (b"Message-ID: <m1@example.com>\r\n"
           b"Date: Mon, 14 Dec 2026 10:00:00 +0000\r\n\r\n")
 
 
+FETCH_META = (b'1 (UID 1 INTERNALDATE "14-Dec-2026 10:00:00 +0000" '
+              b'BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)] {120})')
+
+
 class FakeIMAP:
     def __init__(self):
         self.logged_out = False
+        self.searches = []
+        self.selected = None
+
+    def select(self, folder, readonly=False):
+        self.selected = folder
+        return "OK", [b"1"]
+
+    def response(self, code):
+        return code, [b"4242"]
 
     def search(self, charset, criteria):
+        self.searches.append(criteria)
         if "Message-ID" in criteria:
             return "OK", [b"1"] if "<m1@example.com>" in criteria else [b""]
         return "OK", [b"1"]
 
     def fetch(self, num, spec):
-        return "OK", [(b"1 (BODY[HEADER] {120})", HEADER)]
+        return "OK", [(FETCH_META, HEADER)]
+
+    def uid(self, command, uid, spec):
+        return "OK", [(FETCH_META, HEADER)]
 
     def logout(self):
         self.logged_out = True

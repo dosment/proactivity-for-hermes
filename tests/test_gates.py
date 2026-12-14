@@ -25,10 +25,15 @@ class VerificationGateTests(unittest.TestCase):
         self.assertEqual(outcome.dropped, [])
         self.assertEqual(outcome.held, [])
 
-    def test_changed_evidence_without_judge_drops(self):
+    def test_changed_evidence_without_judge_is_surfaced(self):
+        # Issue #6: with no judge (the agent path) a changed candidate
+        # is not silently dropped; it comes back in `changed` with the
+        # fresh items so the session can resubmit it once.
         self.adapter.set_item(make_item(title="Moved"))
         outcome = self.gate.check([candidate_for(self.item)])
-        self.assertEqual(len(outcome.dropped), 1)
+        self.assertEqual(len(outcome.changed), 1)
+        self.assertEqual(outcome.changed[0][1][0].payload["title"], "Moved")
+        self.assertEqual(outcome.dropped, [])
         self.assertEqual(outcome.passed, [])
 
     def test_changed_evidence_rebuilds_once(self):
@@ -62,10 +67,13 @@ class VerificationGateTests(unittest.TestCase):
         self.assertEqual(len(outcome.held), 1)
         self.assertEqual(outcome.passed, [])
 
-    def test_no_evidence_passes(self):
+    def test_no_evidence_is_rejected(self):
+        # Issue #5: outside a look-back, a candidate with no evidence
+        # cannot be verified and must not be delivered.
         outcome = self.gate.check([Candidate(kind="information",
                                              summary="Plain")])
-        self.assertEqual(len(outcome.passed), 1)
+        self.assertEqual(len(outcome.rejected), 1)
+        self.assertEqual(outcome.passed, [])
 
 
 class PermissionsGateTests(unittest.TestCase):

@@ -15,14 +15,26 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+class FakeState:
+    """Stands in for ctx.state: Hermes exposes the profile-scoped
+    plugin data directory here (issue #24)."""
+
+    def __init__(self, data_dir):
+        self.data_dir = data_dir
+
+
 class FakeCtx:
-    def __init__(self):
+    def __init__(self, data_dir=None):
         self.tools = {}
         self.hooks = {}
         self.commands = {}
+        self.command_kwargs = {}
         self.skills = {}
+        self.skill_kwargs = {}
         self.messages = []
         self.cron_calls = []
+        self.unload_callbacks = []
+        self.state = FakeState(data_dir) if data_dir else None
 
     def register_tool(self, name, toolset, schema, handler):
         self.tools[name] = handler
@@ -30,11 +42,16 @@ class FakeCtx:
     def register_hook(self, name, callback):
         self.hooks[name] = callback
 
-    def register_command(self, name, handler, description=""):
+    def register_command(self, name, handler, description="", **kwargs):
         self.commands[name] = handler
+        self.command_kwargs[name] = kwargs
 
-    def register_skill(self, name, path):
+    def register_skill(self, name, path, **kwargs):
         self.skills[name] = path
+        self.skill_kwargs[name] = kwargs
+
+    def on_unload(self, callback):
+        self.unload_callbacks.append(callback)
 
     def post_message(self, text, channel=None):
         self.messages.append((text, channel))
@@ -67,11 +84,21 @@ class RegistrationTests(unittest.TestCase):
                 "proactivity_list_pending",
                 "proactivity_resolve_pending",
                 "proactivity_update_preferences",
+                "proactivity_lookback_due",
+                "proactivity_upsert_task",
             })
             self.assertEqual(set(ctx.hooks),
                              {"on_session_start", "on_session_end"})
             self.assertIn("proactivity", ctx.commands)
+            # Issue #24: the slash command carries an args_hint so
+            # platforms like Discord register it with arguments.
+            self.assertIn("args_hint", ctx.command_kwargs["proactivity"])
             self.assertIn("proactivity", ctx.skills)
+            # Issue #21: the skill registers with a description.
+            self.assertTrue(
+                ctx.skill_kwargs["proactivity"].get("description"))
+            # Issue #24: unload cleanup is registered.
+            self.assertEqual(len(ctx.unload_callbacks), 1)
             creates = [c for c in ctx.cron_calls
                        if c[1].get("action") == "create"]
             self.assertEqual(len(creates), 4)
