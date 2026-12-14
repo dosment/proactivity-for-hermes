@@ -13,6 +13,9 @@ class PendingResumeTests(unittest.TestCase):
         config = Config(data_dir=Path(self.tmp.name))
         self.runtime = PluginRuntime(ctx=None, config=config)
         self.state = self.runtime.state
+        # The evidence item must exist: approval re-verifies it (#20).
+        self.runtime.adapters["tasks"].upsert_task(
+            {"id": "a1", "title": "Lease renewal", "status": "open"})
         self.pid = self.state.add_pending(
             "send_message", "Email the landlord",
             {"category": "send_message", "description": "Send it"},
