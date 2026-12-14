@@ -148,6 +148,27 @@ class LookEngineTests(unittest.TestCase):
         self.assertEqual(report.delivered, ["From the agent session"])
         self.assertEqual(len(self.fx.transport.sent), 1)
 
+    def test_submit_final_response_mode_skips_router(self):
+        # Scheduled looks run in cron sessions with no conversation for
+        # post_message; the gated text rides back as final_response.
+        self.adapter.set_item(make_item(ts=2000.0))
+        self.fx.engine.collect_brief("morning")
+        report = self.fx.engine.submit_candidates("morning", [{
+            "kind": "information",
+            "summary": "From the cron session",
+            "evidence": [{"source": "fake", "source_id": "a1"}],
+        }], delivery_mode="final_response")
+        self.assertEqual(self.fx.transport.sent, [])
+        self.assertIn("From the cron session", report.final_response)
+        self.assertFalse(report.delivery_failed)
+        self.assertEqual(len(self.fx.state.delivered()), 1)
+
+    def test_submit_final_response_silent_when_nothing_survives(self):
+        self.fx.engine.collect_brief("morning")
+        report = self.fx.engine.submit_candidates(
+            "morning", [], delivery_mode="final_response")
+        self.assertEqual(report.final_response, "[SILENT]")
+
     def test_lookback_reviews_due_sessions(self):
         self.fx.state.record_session_end(
             "sess-1", ended_ts=past_ts(3600), context={"platform": "cli"})

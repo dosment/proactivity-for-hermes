@@ -193,7 +193,8 @@ class StateStore:
             VALUES (?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
                 ended_ts = excluded.ended_ts,
-                context_json = excluded.context_json
+                context_json = excluded.context_json,
+                status = 'waiting' 
             """,
             (session_id, float(ended_ts), json.dumps(context or {})),
         )

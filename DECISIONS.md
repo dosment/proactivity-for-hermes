@@ -7,15 +7,18 @@ down here.
 
 ## 1. Cron registration mechanism
 
-The design names this as a build-time open question. Hermes documents
-a model-facing `cronjob` tool (create, list, update, pause, resume,
-run, remove) and a plugin context with `dispatch_tool`, but does not
-explicitly document plugins registering cron jobs at load time.
+The design names this as a build-time open question. Checked against
+the Hermes docs on 2026-12-14: the model-facing tool is named
+`cronjob_manage` (create, list, update, pause, resume, run, remove),
+and `ctx.dispatch_tool(name, args)` is documented for dispatching
+tools from commands. Whether dispatch works from `register()` at load
+time, with no parent session, is still not documented.
 
 Implementation: registration sits behind a `CronBackend` interface in
 `proactivity/triggers.py`. `DispatchCronBackend` (preferred) calls
-`ctx.dispatch_tool("cronjob", ...)` to list existing jobs and create
-the missing ones: the three looks plus a 15 minute look-back sweep.
+`ctx.dispatch_tool("cronjob_manage", ...)` (falling back to the older
+`cronjob` name) to list existing jobs and create the missing ones:
+the three looks plus a 15 minute look-back sweep.
 If dispatch raises, `ManifestCronBackend` writes the same job
 definitions to `cron-jobs.json` in the data directory and the status
 tool reports the fallback, so scheduled looks are never silently
@@ -24,14 +27,27 @@ the fresh session to run the collect, judge, submit flow with the
 plugin's tools and bundled skill, which is where Hermes cron semantics
 (fresh session per job) fit the design's look runner.
 
-## 2. Gateway channel delivery
+## 2. Delivery from a scheduled look
 
-The documented surface guarantees `ctx.post_message(text)` for
-posting into the user's chat. A channel-targeting parameter is not
-documented. `proactivity/delivery.py` therefore tries
-`ctx.post_message(text, channel=<name>)` when the route includes a
-channel and falls back to a plain post on `TypeError`. Chat delivery,
-the design's stated fallback, is exact.
+Checked against the Hermes docs on 2026-12-14, and the original
+assumption here was wrong in a way that lost messages silently:
+`ctx.post_message(text)` takes no channel argument, posts only into
+the conversation bound to the calling code, and never raises. A cron
+run has no such conversation, so the post is refused with
+`ok=False` / `no_conversation` on the returned handle. The first
+build ignored the handle, so a scheduled look would have recorded
+its message as delivered while nothing reached the user.
+
+Fix: scheduled looks submit with `delivery_mode="final_response"`.
+The gated text comes back in the report's `final_response` field,
+the cron prompt tells the session to return it verbatim, and Hermes
+delivers the job's final response to its deliver target (`[SILENT]`
+sends nothing). A channel route sets that target at job creation.
+`ctx.post_message` remains the transport for looks run inside a live
+conversation, and the transport now raises on a refused handle
+instead of pretending success. One cron job carries one deliver
+target, so the `both` route cannot fan out to origin plus a named
+channel from a scheduled look; it uses the job default.
 
 ## 3. Look runner shape
 
@@ -74,3 +90,14 @@ REPORT calendar-query and parses VEVENTs with a small built-in
 parser. Recurrence expansion, discovery, and sync-token flows are out
 of scope for the reference backend and are documented as such in the
 README; the adapter interface leaves room for a fuller backend.
+
+## 8. Session-end hook cadence
+
+Checked 2026-12-14: `on_session_end` is turn-scoped in Hermes, it
+fires when a `run_conversation` call ends, not once per session
+identity (`on_session_finalize` is the lifetime boundary). That
+actually suits the quiet look-back: each turn refreshes the
+session's idle timestamp, and the sweep only reviews it after the
+configured idle delay with no new turns. Two guards came with this:
+a session that already had its look-back requeues when new turns
+arrive, and cron sessions are not queued for look-back at all.

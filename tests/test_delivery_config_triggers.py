@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 
 from proactivity.config import Config, cron_expression
-from proactivity.delivery import DeliveryRouter, RecordingTransport
+from proactivity.delivery import (DeliveryRouter, RecordingTransport,
+                                  hermes_transport)
 from proactivity.triggers import ManifestCronBackend, desired_jobs
 
 
@@ -53,6 +54,30 @@ class DeliveryRouterTests(unittest.TestCase):
         self.assertEqual(router.dry_run_log, [("hello", None)])
 
 
+class HermesTransportTests(unittest.TestCase):
+    def test_refused_post_raises_instead_of_silent_loss(self):
+        # Hermes post_message never raises; a cron run gets ok=False
+        # with no_conversation. That must surface as a failure.
+        class Handle:
+            ok = False
+            error = "no_conversation"
+
+        class Ctx:
+            def post_message(self, text):
+                return Handle()
+
+        with self.assertRaises(RuntimeError):
+            hermes_transport(Ctx())("hello")
+
+    def test_channel_target_is_refused(self):
+        class Ctx:
+            def post_message(self, text):
+                raise AssertionError("must not be called for a channel")
+
+        with self.assertRaises(RuntimeError):
+            hermes_transport(Ctx())("hello", channel="telegram")
+
+
 class ConfigTests(unittest.TestCase):
     def test_cron_expression(self):
         self.assertEqual(cron_expression("07:30"), "30 7 * * *")
@@ -96,6 +121,15 @@ class TriggerTests(unittest.TestCase):
         ])
         self.assertEqual(jobs[0]["schedule"], "0 7 * * *")
         self.assertEqual(jobs[-1]["schedule"], "*/15 * * * *")
+        self.assertIn("final_response", jobs[0]["prompt"])
+        self.assertIsNone(jobs[0]["deliver"])
+
+    def test_channel_route_sets_cron_deliver_target(self):
+        cfg = Config(data_dir=Path("/tmp/unused"),
+                     delivery_route="channel",
+                     delivery_channel="telegram")
+        jobs = desired_jobs(cfg)
+        self.assertTrue(all(j["deliver"] == "telegram" for j in jobs))
 
     def test_manifest_backend_writes_jobs(self):
         with tempfile.TemporaryDirectory() as tmp:

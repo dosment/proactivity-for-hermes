@@ -13,8 +13,13 @@ prepared, and leave the rest alone.
 2. Judge the briefed items against the preferences in the brief.
 3. Call `proactivity_submit_candidates` with the same window and your
    candidates. The plugin verifies every candidate against its source
-   before delivering, applies the permissions gate to any action, and
-   delivers what survives. Do not deliver anything yourself.
+   before delivering and applies the permissions gate to any action.
+   In a scheduled (cron) look, pass `delivery_mode` as
+   `final_response` and make your final response exactly the
+   report's `final_response` field, verbatim: that is how the gated
+   message reaches the user, and `[SILENT]` means send nothing. In a
+   live conversation the plugin delivers directly; do not repeat the
+   message yourself.
 4. If the brief has no items, or nothing survives your judgment, submit
    an empty candidate list. Silence is a valid outcome.
 
