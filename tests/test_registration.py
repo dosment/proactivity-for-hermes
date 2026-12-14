@@ -88,6 +88,7 @@ class RegistrationTests(unittest.TestCase):
                 "proactivity_activity_log",
                 "proactivity_feedback",
                 "proactivity_lookback_due",
+                "proactivity_urgent_fingerprint",
                 "proactivity_upsert_task",
             })
             self.assertEqual(set(ctx.hooks),

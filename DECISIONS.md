@@ -353,3 +353,32 @@ Implemented all three roadmap waves on top of the verified v1 skeleton:
   and `brief["recent_feedback"]`. Marking an item `handled` suppresses
   subsequent resurfacing of its evidence items; `never` adds to the
   never-list in one step.
+
+## 14. Connector hardening, Slack, HubSpot & MCP urgent monitoring (issues #43 to #48)
+
+- **MCP/tool local-timezone & date-only overlap (#43).** `_MappedConnectorAdapter`
+  now accepts `tz` (from `Config.timezone` or host local tz) and treats
+  date-only `starts_at`/`due` values as spanning the full local day,
+  fixing missed same-day look-ahead items under non-UTC zones.
+- **MCP/tool nested status filtering (#45).** Added `fields.status`
+  (dotted path or fallback list, exposed as `payload["status"]`) and
+  configurable `done_values` applied in `upcoming()`.
+- **MCP/tool cost & scope controls (#46).** Added 60s batched list
+  caching during `fetch()` when `get_tool` is omitted, `max_items` cap
+  with `brief["truncated_sources"]`, per-source `source_costs` in
+  `/proactivity status`, and Linear/HubSpot/Slack presets in
+  `docs/connectors.md`.
+- **Native `SlackAdapter` (#47).** Added stdlib `proactivity/adapters/slack_web.py`
+  reusing `SLACK_BOT_TOKEN` (`xoxb-...`), polling watched channels and
+  thread replies, verifying top-level and reply messages via `fetch()`,
+  and fingerprinting channel heads in `proactivity-urgent-monitor.py`.
+- **Native `HubSpotAdapter` (#48).** Added stdlib `proactivity/adapters/hubspot_crm.py`
+  using Private App Bearer token `HUBSPOT_ACCESS_TOKEN`, polling and
+  verifying CRM v3 deals/tasks/tickets, surfacing approaching deal close
+  dates and open tasks in `upcoming()`, and fingerprinting latest
+  modified records in `proactivity-urgent-monitor.py`.
+- **Urgent lane coverage for MCP/tool sources (#44).** Added
+  `source_fingerprints` table in `state.db`, `proactivity_urgent_fingerprint`
+  tool, optional supervised gateway refresh loop via `ctx.spawn_task`,
+  monitor-script reading of `source_fingerprints`, and per-source
+  `urgent_coverage` reporting in `/proactivity status`.

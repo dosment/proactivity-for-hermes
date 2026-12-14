@@ -114,6 +114,17 @@ directory to override defaults:
       "username": "me@example.com",
       "folder": "INBOX",
       "password_env": "PROACTIVITY_IMAP_PASSWORD"
+    },
+    "slack": {
+      "token_env": "SLACK_BOT_TOKEN",
+      "channels": ["C0123456789"],
+      "include_threads": true,
+      "ignore_bots": true
+    },
+    "hubspot": {
+      "token_env": "HUBSPOT_ACCESS_TOKEN",
+      "objects": ["deals", "tasks"],
+      "owner_id": "12345678"
     }
   }
 }
@@ -163,14 +174,30 @@ directory to override defaults:
           - gmail
   ```
 
+- **Native Slack (`adapters.slack`, bot token):** Reuses Hermes's
+  `SLACK_BOT_TOKEN` (`xoxb-...`) by default (`token_env`). Watches
+  channels the bot has been invited to (`channels: ["C0123456789"]`),
+  walks active thread replies (`include_threads: true`), optionally
+  discovers bot DMs (`include_bot_dms: false`), and filters bot/join
+  noise. Required bot scopes: `channels:history`, `groups:history`
+  (private channels), optional `im:history` and `users:read`. Note: a
+  bot token sees only channels the bot is in and DMs with the bot, not
+  personal coworker DMs.
+- **Native HubSpot (`adapters.hubspot`, service key):** Uses a HubSpot
+  Private App access token from `HUBSPOT_ACCESS_TOKEN` (`token_env`).
+  Watches `objects` (`["deals", "tasks"]`, optional `"tickets"`),
+  filters by optional `owner_id`, feeds approaching deal close dates
+  and open HubSpot tasks into look-ahead (`upcoming()`), and excludes
+  `closed_deal_stages` (`["closedwon", "closedlost"]`).
 - **Urgent lane (`urgent.enabled: true`):** `proactivity-urgent-monitor.py`
-  fingerprints `tasks.json`, IMAP (`STATUS UIDVALIDITY UIDNEXT`), and
-  CalDAV (`PROPFIND getctag/getetag`). Because Hermes sanitizes cron
-  script environments, add `PROACTIVITY_IMAP_PASSWORD` and/or
-  `PROACTIVITY_CALDAV_PASSWORD` to `terminal.env_passthrough` in
-  `~/.hermes/config.yaml` if you want the urgent monitor to watch
-  remote IMAP/CalDAV sources (MCP/tool connectors are checked by
-  scheduled looks, not the standalone urgent monitor script).
+  fingerprints `tasks.json`, IMAP (`STATUS UIDVALIDITY UIDNEXT`),
+  CalDAV (`PROPFIND getctag/getetag`), Slack (`conversations.history`
+  `limit=1`), HubSpot (`limit=1` descending `hs_lastmodifieddate`), and
+  gateway-refreshed MCP/tool `source_fingerprints` in `state.db`. Add
+  any remote adapter's `password_env`/`token_env` to
+  `terminal.env_passthrough` in `~/.hermes/config.yaml` (run
+  `/proactivity status` to see exact variable names, per-source urgent
+  coverage, and estimated calls per look).
 - **Timezone (`timezone`):** Optional IANA zone name (e.g.
   `"America/Chicago"`). Defaults to the host's local timezone for
   interpreting date-only due dates (`YYYY-MM-DD`), all-day `VALUE=DATE`
@@ -246,7 +273,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-167 tests, all passing. The suite covers dedupe and watermark
+176 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume, all three adapters (with
 fakes for IMAP and CalDAV), delivery routing and retry, a
 registration smoke test against a fake Hermes context, and a

@@ -8,7 +8,9 @@ from ..config import Config
 from .base import Item, SourceAdapter, SourceUnavailable
 from .calendar_caldav import CalendarAdapter
 from .email_imap import EmailAdapter
+from .hubspot_crm import HubSpotAdapter
 from .mcp_adapter import McpAdapter, ToolAdapter
+from .slack_web import SlackAdapter
 from .tasks_local import TasksAdapter
 
 __all__ = [
@@ -18,6 +20,8 @@ __all__ = [
     "TasksAdapter",
     "EmailAdapter",
     "CalendarAdapter",
+    "SlackAdapter",
+    "HubSpotAdapter",
     "McpAdapter",
     "ToolAdapter",
     "build_adapters",
@@ -26,9 +30,10 @@ __all__ = [
 
 def build_adapters(config: Config, ctx=None) -> dict[str, SourceAdapter]:
     """The local tasks adapter is always on. Calendar (CalDAV), email
-    (IMAP), MCP sources (type='mcp' or 'server' set), and Hermes plugin
-    tool sources (type='tool') join it when configured under
-    adapters.<name> in config.json (issue #40)."""
+    (IMAP), Slack (bot token), HubSpot (service key), MCP sources
+    (type='mcp' or 'server' set), and Hermes plugin tool sources
+    (type='tool') join it when configured under adapters.<name> in
+    config.json (issues #40, #43, #47, #48)."""
     tz = config.timezone or None
     adapters: dict[str, SourceAdapter] = {
         "tasks": TasksAdapter(config.tasks_path, tz=tz),
@@ -38,10 +43,19 @@ def build_adapters(config: Config, ctx=None) -> dict[str, SourceAdapter]:
             continue
         adapter_type = str(settings.get("type", "")).strip().lower()
         if adapter_type == "mcp" or (not adapter_type and "server" in settings):
-            adapters[name] = McpAdapter(name, settings, ctx=ctx)
+            adapters[name] = McpAdapter(name, settings, ctx=ctx, tz=tz)
         elif adapter_type == "tool" or (
                 not adapter_type and "list_tool" in settings):
-            adapters[name] = ToolAdapter(name, settings, ctx=ctx)
+            adapters[name] = ToolAdapter(name, settings, ctx=ctx, tz=tz)
+        elif adapter_type == "slack" or (
+                not adapter_type and name == "slack"):
+            adapters[name] = SlackAdapter(settings)
+        elif adapter_type == "hubspot" or (
+                not adapter_type and name == "hubspot"):
+            hs_cfg = dict(settings)
+            if tz and "timezone" not in hs_cfg:
+                hs_cfg["timezone"] = tz
+            adapters[name] = HubSpotAdapter(hs_cfg)
         elif name == "calendar" or adapter_type == "caldav":
             cal_cfg = dict(settings)
             if tz and "timezone" not in cal_cfg:

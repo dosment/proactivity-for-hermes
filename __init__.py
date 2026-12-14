@@ -161,6 +161,12 @@ def register(ctx):
             "before doing any real work.",
             {}, [], wrap(runtime.tool_lookback_due)),
         _tool(
+            "proactivity_urgent_fingerprint",
+            "Refresh plugin-side urgent fingerprints for configured "
+            "MCP/tool sources into state.db so the urgent monitor "
+            "script can wake on changes.",
+            {}, [], wrap(runtime.tool_urgent_fingerprint)),
+        _tool(
             "proactivity_upsert_task",
             "Create or update a task in the plugin's local tasks "
             "store, the always-on source the looks poll.",

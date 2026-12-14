@@ -1,4 +1,4 @@
-"""Source adapters backed by Hermes's existing connectors (issue #40).
+"""Source adapters backed by Hermes's existing connectors (issues #40, #43-#46).
 
 Two thin adapters share one mapping engine:
   McpAdapter   calls `ctx.call_mcp(server, tool, args)` (requires the
@@ -9,18 +9,37 @@ Two thin adapters share one mapping engine:
                plugins (such as the bundled `google` plugin) can also
                feed proactivity looks without duplicate credentials.
 
-Both implement poll(since), fetch(source_id), and upcoming(start, end)
-with declarative dotted-path field mappings in config.json.
+Both implement poll(since), fetch(source_id), upcoming(start, end), and
+optional fingerprint() with declarative dotted-path field mappings,
+local-timezone date-only overlap (#43), configurable nested status
+filtering (#45), batch verification caching, and max_items caps (#46).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable, Optional
+from zoneinfo import ZoneInfo
 
 from .base import Item, SourceAdapter, SourceUnavailable
+
+_FETCH_CACHE_SECONDS = 60.0
+_DEFAULT_DONE_VALUES = frozenset({"cancelled", "canceled", "done", "completed"})
+_CANCELLED_VALUES = frozenset({"cancelled", "canceled"})
+
+
+def _resolve_tz(tz: Optional[tzinfo | str] = None) -> tzinfo:
+    if isinstance(tz, str) and tz.strip():
+        try:
+            return ZoneInfo(tz.strip())
+        except Exception:
+            pass
+    if isinstance(tz, tzinfo):
+        return tz
+    return datetime.now().astimezone().tzinfo
 
 
 def _extract_path(obj: Any, path: Any) -> Any:
@@ -44,28 +63,52 @@ def _extract_path(obj: Any, path: Any) -> Any:
     return cur
 
 
-def _parse_ts(value: Any) -> Optional[float]:
+def _parse_ts_range(value: Any, tz: Optional[tzinfo | str] = None
+                    ) -> Optional[tuple[float, float]]:
+    """Parse an epoch number, ISO datetime, or date-only YYYY-MM-DD into
+    a `(start_ts, end_ts)` range in local/configured timezone (#43).
+
+    Date-only values span the entire local day `[00:00 local, next_day
+    00:00 local)`, so items due today match a morning look in non-UTC
+    timezones. Floating datetimes resolve in local/configured tz;
+    offset/Z-aware datetimes keep their explicit offset.
+    """
     if value is None or value == "":
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        ts = float(value)
+        # Heuristic: HubSpot/Gmail internalDate often arrive in epoch ms.
+        if ts > 1e12:
+            ts = ts / 1000.0
+        return ts, ts
     raw = str(value).strip()
     if not raw:
         return None
     try:
-        return float(raw)
+        ts = float(raw)
+        if ts > 1e12:
+            ts = ts / 1000.0
+        return ts, ts
     except ValueError:
         pass
+    local_tz = _resolve_tz(tz)
     try:
         if "T" in raw or " " in raw:
             dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.timestamp()
-        dt = datetime.fromisoformat(raw).replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+                dt = dt.replace(tzinfo=local_tz)
+            ts = dt.timestamp()
+            return ts, ts
+        start_dt = datetime.fromisoformat(raw).replace(tzinfo=local_tz)
+        end_dt = start_dt + timedelta(days=1)
+        return start_dt.timestamp(), end_dt.timestamp()
     except ValueError:
         return None
+
+
+def _parse_ts(value: Any, tz: Optional[tzinfo | str] = None) -> Optional[float]:
+    rng = _parse_ts_range(value, tz=tz)
+    return None if rng is None else rng[0]
 
 
 def _iso_utc(ts: float) -> str:
@@ -106,10 +149,12 @@ class _MappedConnectorAdapter(SourceAdapter):
     adapters."""
 
     def __init__(self, name: str, settings: dict,
-                 invoker: Callable[[str, dict], Any]):
+                 invoker: Callable[[str, dict], Any],
+                 tz: Optional[tzinfo | str] = None):
         self.name = name
         self.settings = dict(settings)
         self._invoke = invoker
+        self.tz = settings.get("timezone") or tz
         self.kind = str(settings.get("kind", "item"))
         self.list_tool = str(settings.get("list_tool", ""))
         self.list_args = dict(settings.get("list_args") or {})
@@ -123,6 +168,11 @@ class _MappedConnectorAdapter(SourceAdapter):
             settings.get("upcoming_args") or self.list_args)
         self.upcoming_start_arg = settings.get("upcoming_start_arg")
         self.upcoming_end_arg = settings.get("upcoming_end_arg")
+        self.monitor_tool = settings.get("monitor_tool")
+        self.monitor_args = dict(
+            settings.get("monitor_args") or self.list_args)
+        self.urgent_monitor = bool(
+            settings.get("urgent_monitor", bool(self.monitor_tool)))
         self.items_path = settings.get("items_path", "items")
         self.fields = dict(settings.get("fields") or {})
         self.id_field = self.fields.get("id", "id")
@@ -132,10 +182,35 @@ class _MappedConnectorAdapter(SourceAdapter):
             "starts_at", ["start.dateTime", "start.date", "starts_at", "due"])
         self.ends_at_field = self.fields.get(
             "ends_at", ["end.dateTime", "end.date", "ends_at"])
+        self.status_field = self.fields.get("status", "status")
+        raw_done = settings.get("done_values")
+        if raw_done is not None:
+            self.done_values = frozenset(
+                str(v).strip().lower() for v in raw_done if str(v).strip())
+        else:
+            self.done_values = _DEFAULT_DONE_VALUES
+        raw_max = settings.get("max_items")
+        try:
+            self.max_items: Optional[int] = (
+                max(1, int(raw_max)) if raw_max is not None else None
+            )
+        except (TypeError, ValueError):
+            self.max_items = None
+        self.last_overflow: int = 0
+        self._fetch_cache: Optional[tuple[float, list[dict]]] = None
         self.payload_fields = {
             k: v for k, v in self.fields.items()
-            if k not in ("id", "timestamp", "starts_at", "ends_at")
+            if k not in ("id", "timestamp", "starts_at", "ends_at", "status")
         }
+
+    def estimated_calls_per_look(self) -> str:
+        """Approximate connector API calls per scheduled look (#46)."""
+        base = "1 list"
+        if self.upcoming_start_arg or self.kind in ("event", "task"):
+            base = "1-2 list"
+        if self.get_tool:
+            return f"{base} + 1 get/verified item"
+        return f"{base} (batched verification)"
 
     def _call(self, tool: str, args: dict) -> Any:
         if not tool:
@@ -158,19 +233,29 @@ class _MappedConnectorAdapter(SourceAdapter):
                 found = _extract_path(data, self.items_path)
                 if isinstance(found, list):
                     return [r for r in found if isinstance(r, dict)]
-            for fallback in ("items", "events", "messages", "tasks", "results"):
+            for fallback in ("items", "events", "messages", "tasks",
+                             "issues", "results"):
                 val = data.get(fallback)
                 if isinstance(val, list):
                     return [r for r in val if isinstance(r, dict)]
         return []
 
+    def _extract_status(self, rec: dict) -> Optional[str]:
+        val = _extract_path(rec, self.status_field)
+        if val is None:
+            return None
+        s = str(val).strip()
+        return s if s else None
+
     def _record_to_item(self, rec: dict) -> Optional[Item]:
         raw_id = _extract_path(rec, self.id_field)
         if raw_id is None or str(raw_id).strip() == "":
             return None
-        ts = _parse_ts(_extract_path(rec, self.timestamp_field))
-        starts_ts = _parse_ts(_extract_path(rec, self.starts_at_field))
-        ends_ts = _parse_ts(_extract_path(rec, self.ends_at_field))
+        ts = _parse_ts(_extract_path(rec, self.timestamp_field), tz=self.tz)
+        starts_ts = _parse_ts(
+            _extract_path(rec, self.starts_at_field), tz=self.tz)
+        ends_ts = _parse_ts(
+            _extract_path(rec, self.ends_at_field), tz=self.tz)
         if ts is None:
             ts = starts_ts if starts_ts is not None else time.time()
         payload: dict[str, Any] = {}
@@ -181,9 +266,12 @@ class _MappedConnectorAdapter(SourceAdapter):
                     payload[out_key] = val
         else:
             for key in ("summary", "title", "subject", "description",
-                        "snippet", "from", "status", "due"):
+                        "snippet", "from", "due"):
                 if key in rec and rec[key] is not None:
                     payload[key] = rec[key]
+        status = self._extract_status(rec)
+        if status is not None:
+            payload["status"] = status
         if starts_ts is not None:
             payload["starts_at"] = starts_ts
         if ends_ts is not None:
@@ -196,7 +284,17 @@ class _MappedConnectorAdapter(SourceAdapter):
             payload=payload,
         )
 
+    def _apply_cap(self, items: list[Item]) -> list[Item]:
+        if self.max_items is not None and len(items) > self.max_items:
+            ordered = sorted(items, key=lambda i: i.timestamp, reverse=True)
+            self.last_overflow += len(ordered) - self.max_items
+            return ordered[:self.max_items]
+        return items
+
     def poll(self, since: float) -> list[Item]:
+        # Invalidate batch-verification cache on every fresh poll (#46).
+        self._fetch_cache = None
+        self.last_overflow = 0
         args = dict(self.list_args)
         if self.since_arg:
             args[self.since_arg] = (
@@ -208,7 +306,19 @@ class _MappedConnectorAdapter(SourceAdapter):
             item = self._record_to_item(rec)
             if item is not None and item.timestamp > since:
                 out.append(item)
-        return out
+        return self._apply_cap(out)
+
+    def _batch_list_records(self) -> list[dict]:
+        """Single cached list_tool call per verification pass when
+        get_tool is not configured (#46)."""
+        now = time.time()
+        if self._fetch_cache is not None \
+                and now - self._fetch_cache[0] < _FETCH_CACHE_SECONDS:
+            return self._fetch_cache[1]
+        data = self._call(self.list_tool, dict(self.list_args))
+        records = self._extract_records(data)
+        self._fetch_cache = (now, records)
+        return records
 
     def fetch(self, source_id: str) -> Optional[Item]:
         if self.get_tool:
@@ -224,18 +334,19 @@ class _MappedConnectorAdapter(SourceAdapter):
             if data is None:
                 return None
             if isinstance(data, dict):
-                if str(data.get("status", "")).lower() == "cancelled":
+                status = (self._extract_status(data) or "").lower()
+                if status in _CANCELLED_VALUES:
                     return None
                 item = self._record_to_item(data)
                 if item is not None:
                     return item
             return None
-        # Fallback when no get_tool is configured: scan list_tool.
-        data = self._call(self.list_tool, dict(self.list_args))
-        for rec in self._extract_records(data):
+        # Batched fallback when no get_tool is configured (#46).
+        for rec in self._batch_list_records():
             item = self._record_to_item(rec)
             if item is not None and item.source_id == source_id:
-                if str(rec.get("status", "")).lower() == "cancelled":
+                status = (self._extract_status(rec) or "").lower()
+                if status in _CANCELLED_VALUES:
                     return None
                 return item
         return None
@@ -243,6 +354,7 @@ class _MappedConnectorAdapter(SourceAdapter):
     def upcoming(self, window_start: float, window_end: float) -> list[Item]:
         if not self.upcoming_start_arg and self.kind not in ("event", "task"):
             return []
+        self._fetch_cache = None
         args = dict(self.upcoming_args)
         if self.upcoming_start_arg:
             args[self.upcoming_start_arg] = (
@@ -257,22 +369,52 @@ class _MappedConnectorAdapter(SourceAdapter):
         data = self._call(self.upcoming_tool, args)
         out: list[Item] = []
         for rec in self._extract_records(data):
-            if str(rec.get("status", "")).lower() in (
-                    "cancelled", "canceled", "done", "completed"):
+            status = (self._extract_status(rec) or "").lower()
+            if status and status in self.done_values:
+                continue
+            raw_starts = _extract_path(rec, self.starts_at_field)
+            rng = _parse_ts_range(raw_starts, tz=self.tz)
+            if rng is None:
+                continue
+            starts_lo, starts_hi = rng
+            if starts_hi < window_start or starts_lo > window_end:
                 continue
             item = self._record_to_item(rec)
-            if item is None:
-                continue
-            starts = item.payload.get("starts_at")
-            if starts is not None and window_start <= float(starts) <= window_end:
+            if item is not None:
                 out.append(item)
-        return out
+        return self._apply_cap(out)
+
+    def fingerprint(self) -> Optional[str]:
+        """Cheap deterministic fingerprint for urgent-lane monitoring
+        (#44). Uses `monitor_tool` if configured, else `list_tool`."""
+        tool = self.monitor_tool or self.list_tool
+        if not tool:
+            return None
+        args = dict(self.monitor_args) if self.monitor_tool \
+            else dict(self.list_args)
+        data = self._call(tool, args)
+        records = self._extract_records(data)
+        if records:
+            tokens = []
+            for rec in records:
+                item = self._record_to_item(rec)
+                if item is not None:
+                    tokens.append(
+                        f"{item.source_id}:{item.content_hash()[:12]}")
+            if not tokens:
+                return ""
+            tokens.sort()
+            digest = hashlib.sha256("\n".join(tokens).encode()).hexdigest()
+            return digest[:16]
+        canonical = json.dumps(data, sort_keys=True, default=str)
+        return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
 class McpAdapter(_MappedConnectorAdapter):
     """Adapter backed by `ctx.call_mcp(server, tool, args)` (issue #40)."""
 
-    def __init__(self, name: str, settings: dict, ctx=None):
+    def __init__(self, name: str, settings: dict, ctx=None,
+                 tz: Optional[tzinfo | str] = None):
         self.server = str(settings["server"])
         call_mcp = settings.get("_call_mcp")
         if call_mcp is None and ctx is not None:
@@ -288,14 +430,15 @@ class McpAdapter(_MappedConnectorAdapter):
             except TypeError:
                 return call_mcp(self.server, tool, args)
 
-        super().__init__(name=name, settings=settings, invoker=_invoke)
+        super().__init__(name=name, settings=settings, invoker=_invoke, tz=tz)
 
 
 class ToolAdapter(_MappedConnectorAdapter):
     """Adapter backed by `ctx.dispatch_tool(tool, args)` for native
     Hermes plugins such as the bundled `google` plugin (issue #40)."""
 
-    def __init__(self, name: str, settings: dict, ctx=None):
+    def __init__(self, name: str, settings: dict, ctx=None,
+                 tz: Optional[tzinfo | str] = None):
         dispatch = settings.get("_dispatch_tool")
         if dispatch is None and ctx is not None:
             dispatch = getattr(ctx, "dispatch_tool", None)
@@ -306,4 +449,4 @@ class ToolAdapter(_MappedConnectorAdapter):
                     f"tool adapter {name!r} has no Hermes ctx.dispatch_tool")
             return dispatch(tool, args)
 
-        super().__init__(name=name, settings=settings, invoker=_invoke)
+        super().__init__(name=name, settings=settings, invoker=_invoke, tz=tz)
