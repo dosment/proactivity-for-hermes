@@ -665,7 +665,8 @@ class PluginRuntime:
                     f"#{pid}" for pid in item["expired_ids"]))
             if item["health_notices"]:
                 parts.append("source health: " + "; ".join(
-                    item["health_notices"]))
+                    h.removeprefix("Source health: ")
+                    for h in item["health_notices"]))
             counts = []
             if item["dropped"]:
                 counts.append(f"{item['dropped']} dropped")
