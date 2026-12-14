@@ -57,6 +57,15 @@ LOOKBACK_NOTE = (
 )
 
 
+def _format_line(line: str, verified: bool) -> str:
+    """Prefix unverified look-back items so delivered text visibly
+    distinguishes conversation notes from source-verified facts
+    (issue #28)."""
+    if verified:
+        return line
+    return f"From our conversation (unverified): {line}"
+
+
 @dataclass
 class LookReport:
     window: str
@@ -277,6 +286,7 @@ class LookEngine:
         return passed, still_held, changed, plan
 
     def _apply_held_plan(self, plan: list) -> None:
+        expired_rows: list[dict] = []
         for row, outcome in plan:
             if outcome == "delete":
                 self.state.delete_held(row["id"])
@@ -284,12 +294,39 @@ class LookEngine:
                 attempts = int(row["attempts"]) + 1
                 if attempts >= self.held_max_attempts:
                     self.state.delete_held(row["id"])
+                    expired_rows.append(row)
                     self.state.log(
                         "info", "held_candidate_expired",
                         f"held #{row['id']} expired after {attempts} "
                         "attempts")
                 else:
                     self.state.set_held_attempts(row["id"], attempts)
+        if not expired_rows:
+            return
+        # Issue #29: an expired held candidate's evidence items must be
+        # able to resurface once its source recovers. Because the
+        # watermark already moved past those items when they were first
+        # briefed, unmark them and rewind each affected source's
+        # watermark just behind the expired item's timestamp (skipping
+        # any item still referenced by another active held row). Already
+        # processed sibling items remain in seen_items, so dedupe skips
+        # them cleanly.
+        still_held_keys = {
+            f"{d['source']}:{d['source_id']}"
+            for row in self.state.list_held()
+            for d in row["payload"].get("items", [])
+            if isinstance(d, dict) and "source" in d and "source_id" in d
+        }
+        for row in expired_rows:
+            for item_dict in row["payload"].get("items", []):
+                try:
+                    item = Item.from_dict(item_dict)
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if item.dedupe_key in still_held_keys:
+                    continue
+                self.state.unmark_seen(item.dedupe_key)
+                self.state.rewind_watermark(item.source, item.timestamp - 1e-3)
 
     # -- shared tail ------------------------------------------------------------
 
@@ -370,9 +407,10 @@ class LookEngine:
         # changes for verdicts (pending rows, execution hand-back rows,
         # delivered log) happen only after delivery is assured.
         lines: list[str] = []
+        report_entries: list[dict] = []
         delivered_summaries: list[str] = []
         pending_verdicts: list[ActionVerdict] = []
-        execute_verdicts: list[ActionVerdict] = []
+        execute_verdicts: list[tuple[ActionVerdict, dict]] = []
         for verdict in verdicts:
             cand = verdict.candidate
             if verdict.verdict == "execute":
@@ -383,9 +421,13 @@ class LookEngine:
                             # The gate was called with persist=False,
                             # so the executor has not run; do not run
                             # it here either, and do not claim "Done".
-                            lines.append(
+                            line = _format_line(
                                 f"Would run: {cand.summary} "
-                                "(dry run; nothing was executed)")
+                                "(dry run; nothing was executed)",
+                                verdict.verified)
+                            lines.append(line)
+                            report_entries.append(
+                                {"type": "static", "text": line})
                         else:
                             # Code-driven path: the gate rendered the
                             # verdict only (persist=False), so the
@@ -393,37 +435,57 @@ class LookEngine:
                             # because its output may be the content.
                             executor(cand)
                             report.executed.append(cand.summary)
-                            lines.append(f"Done: {cand.summary}")
+                            line = _format_line(
+                                f"Done: {cand.summary}", verdict.verified)
+                            lines.append(line)
+                            report_entries.append(
+                                {"type": "static", "text": line})
                     else:
-                        execute_verdicts.append(verdict)
+                        entry = {
+                            "type": "execute",
+                            "pending_id": None,
+                            "summary": cand.summary,
+                            "verified": verdict.verified,
+                        }
+                        execute_verdicts.append((verdict, entry))
+                        report_entries.append(entry)
                         if delivery_mode == "final_response":
-                            # Issue #4: this text is sent by the cron
-                            # session as its final response, which
-                            # happens only after the session has run
-                            # the action and resolved it done. Wording
-                            # that says "the session runs it" would
-                            # describe a pending state after the fact.
-                            lines.append(
-                                f"Done: {cand.summary} "
-                                "(run by the session under your "
-                                "standing permit)")
+                            # Issue #27: nothing has executed yet at
+                            # submit time. Never claim "Done" before
+                            # the session runs the action and confirms
+                            # via proactivity_resolve_pending +
+                            # proactivity_finalize_report.
+                            line = _format_line(
+                                f"Approved, not yet run: {cand.summary} "
+                                "(permitted category; not confirmed done)",
+                                verdict.verified)
                         else:
-                            lines.append(
+                            line = _format_line(
                                 f"Approved to run: {cand.summary} "
                                 "(permitted category; the session runs it "
-                                "and confirms)")
+                                "and confirms)",
+                                verdict.verified)
+                        lines.append(line)
                 else:
                     delivered_summaries.append(cand.summary)
-                    lines.append(cand.summary)
+                    line = _format_line(cand.summary, verdict.verified)
+                    lines.append(line)
+                    report_entries.append({"type": "static", "text": line})
             else:
                 if cand.action:
                     pending_verdicts.append(verdict)
-                    lines.append(
+                    line = _format_line(
                         f"Decision needed: {cand.summary} "
-                        "(reply to approve or decline)")
+                        "(reply to approve or decline)",
+                        verdict.verified)
+                    lines.append(line)
+                    report_entries.append({"type": "static", "text": line})
                 else:
                     delivered_summaries.append(cand.summary)
-                    lines.append(f"Decision needed: {cand.summary}")
+                    line = _format_line(
+                        f"Decision needed: {cand.summary}", verdict.verified)
+                    lines.append(line)
+                    report_entries.append({"type": "static", "text": line})
 
         delivered_ok = True
         if lines:
@@ -460,7 +522,7 @@ class LookEngine:
             report.to_execute = [
                 {"id": None, "summary": v.candidate.summary,
                  "action": v.candidate.action}
-                for v in execute_verdicts]
+                for v, _entry in execute_verdicts]
             return report
 
         route = "cron_final_response" \
@@ -472,7 +534,7 @@ class LookEngine:
         for verdict in pending_verdicts:
             report.decisions.append(permits._persist_pending(
                 verdict.candidate))
-        for verdict in execute_verdicts:
+        for verdict, entry in execute_verdicts:
             cand = verdict.candidate
             category = normalize_category(
                 cand.action.get("category", "")) if cand.action else ""
@@ -480,20 +542,21 @@ class LookEngine:
                 category=category, summary=cand.summary,
                 action=cand.action, evidence=cand.evidence_refs())
             # Pre-approved by the permit list; the session executes it
-            # and closes it with decision "done" (issue #4).
-            self.state.set_pending_status(pid, "approved")
+            # and closes it with decision "done" or "failed" (issues #4, #27).
+            self.state.transition_pending_status(pid, "pending", "approved")
+            entry["pending_id"] = pid
             report.to_execute.append(
                 {"id": pid, "summary": cand.summary, "action": cand.action})
+        if delivery_mode == "final_response" and report_entries:
+            self.state.save_report(report.report_id, window, report_entries)
 
-        # Bookkeeping: briefed items are seen and watermarks advance,
-        # except evidence items of candidates still held: their retry
-        # rides on the held row, and leaving them unseen lets them
-        # resurface if the hold ever expires.
-        held_keys = {i.dedupe_key for cand in outcome.held
-                     for i in cand.evidence}
+        # Bookkeeping: briefed items are marked seen and watermarks
+        # advance. While a candidate is held its retry rides on the
+        # held_candidates row; if the hold later expires, _apply_held_plan
+        # unmarks its evidence and rewinds the source watermark so it can
+        # resurface once the source recovers (issue #29).
         for item in items:
-            if item.dedupe_key not in held_keys:
-                self.state.mark_seen(item)
+            self.state.mark_seen(item)
         for name, ts in watermarks.items():
             self.state.set_watermark(name, ts)
         if window == "lookback":
@@ -506,6 +569,52 @@ class LookEngine:
             f"delivered={len(report.delivered)} "
             f"decisions={len(report.decisions)}")
         return report
+
+    def finalize_report(self, report_id: str) -> dict:
+        """Build final_response for a scheduled look from the actual
+        post-execution statuses of its permitted actions (issue #27)."""
+        stored = self.state.get_report(report_id)
+        if stored is None:
+            raise ValueError(
+                f"report {report_id!r} is unknown or expired")
+        window = stored["window"]
+        lines: list[str] = []
+        actions: list[dict] = []
+        for entry in stored.get("entries", []):
+            if entry.get("type") == "execute":
+                pid = entry.get("pending_id")
+                summary = str(entry.get("summary", ""))
+                verified = bool(entry.get("verified", True))
+                row = self.state.get_pending(int(pid)) \
+                    if pid is not None else None
+                status = row["status"] if row is not None else "unknown"
+                actions.append({"id": pid, "status": status})
+                if status == "done":
+                    line = (f"Done: {summary} "
+                            "(run under your standing permit)")
+                elif status == "failed":
+                    line = (f"Could not run: {summary} "
+                            "(permitted action failed)")
+                else:
+                    line = (f"Approved, not yet run: {summary} "
+                            "(permitted category; not confirmed done)")
+                lines.append(_format_line(line, verified))
+            else:
+                lines.append(str(entry.get("text", "")))
+        if lines:
+            header = f"Proactivity {window} look:"
+            text = "\n".join([header] + [f"- {l}" for l in lines])
+            final_response = text
+        else:
+            text = ""
+            final_response = "[SILENT]"
+        return {
+            "report_id": report_id,
+            "window": window,
+            "text": text,
+            "final_response": final_response,
+            "actions": actions,
+        }
 
     # -- entry points ---------------------------------------------------------
 
@@ -573,7 +682,7 @@ class LookEngine:
                               lookback_ids=lookback_ids,
                               invalid_candidates=invalid)
         report.brief_id = resolved_id
-        if report.changed:
+        if report.changed and not report.dry_run:
             # Issue #6: the brief above is consumed, but changed
             # candidates are only useful if the session can resubmit
             # them once against the fresh facts. Park those fresh

@@ -1161,10 +1161,10 @@ class CronDispatchErrorTests(unittest.TestCase):
 # ---------------------------------------------------------------- #4
 
 class FinalResponseWordingTests(unittest.TestCase):
-    def test_final_response_text_is_not_pending_after_execution(self):
-        # Issue #4: in final_response mode the session runs the
-        # action first and only then sends this text, so it must not
-        # read "the session runs it and confirms".
+    def test_final_response_never_claims_done_before_resolution(self):
+        # Issues #4 and #27: at submit time nothing has run yet. The
+        # initial final_response must never claim "Done:"; completion
+        # wording appears only after resolving done and finalizing.
         prefs = Preferences(permits={"file_write"})
         fx = EngineFixture(preferences=prefs)
         try:
@@ -1179,10 +1179,25 @@ class FinalResponseWordingTests(unittest.TestCase):
             }], brief_id=brief["brief_id"],
                 delivery_mode="final_response")
             self.assertEqual(len(report.to_execute), 1)
-            self.assertNotIn("Approved to run", report.final_response)
-            self.assertNotIn("runs it", report.final_response)
+            self.assertNotIn("Done:", report.final_response)
+            self.assertIn("Approved, not yet run", report.final_response)
+
+            # Even if finalize_report is called while unresolved, it
+            # still must not claim completion.
+            unresolved = fx.engine.finalize_report(report.report_id)
+            self.assertNotIn("Done:", unresolved["final_response"])
+            self.assertIn("Approved, not yet run",
+                          unresolved["final_response"])
+
+            # Once resolved done, finalize_report claims Done truthfully.
+            pid = report.to_execute[0]["id"]
+            self.assertTrue(fx.state.transition_pending_status(
+                pid, "approved", "done"))
+            finalized = fx.engine.finalize_report(report.report_id)
             self.assertIn("Done: Wrote the notes file",
-                          report.final_response)
+                          finalized["final_response"])
+            self.assertNotIn("Approved, not yet run",
+                             finalized["final_response"])
         finally:
             fx.cleanup()
 
@@ -1542,6 +1557,352 @@ class IMAPRoundTwoTests(unittest.TestCase):
         matching = StrictIMAP(NOID_HEADER, uidvalidity="4242")
         adapter = self._adapter(matching)
         self.assertIsNotNone(adapter.fetch("uid:4242:7"))
+
+
+# ================================================================
+# Round 3 review fixes (issues #27 to #31)
+# ================================================================
+
+
+# ---------------------------------------------------------------- #27
+
+class FinalizeReportTests(unittest.TestCase):
+    def test_failed_and_done_actions_finalize_truthfully(self):
+        # Issue #27: runtime tool_finalize_report renders each permitted
+        # action from its real post-execution DB status.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp))
+            rt = PluginRuntime(ctx=None, config=cfg)
+            try:
+                rt.prefs_file.update("add_permit", "file_write")
+                rt.refresh_preferences()
+                rt.state.set_watermark("tasks", 1000.0)
+                rt.adapters["tasks"].upsert_task(
+                    {"id": "t1", "title": "Draft notes", "status": "open"})
+                rt.adapters["tasks"].upsert_task(
+                    {"id": "t2", "title": "Update index", "status": "open"})
+                brief = json.loads(rt.tool_collect_brief({"window": "morning"}))
+                submit = json.loads(rt.tool_submit_candidates({
+                    "window": "morning",
+                    "brief_id": brief["brief_id"],
+                    "delivery_mode": "final_response",
+                    "candidates": [
+                        {
+                            "kind": "prepared",
+                            "summary": "Wrote notes",
+                            "evidence": [{"source": "tasks", "source_id": "t1"}],
+                            "action": {"category": "file_write",
+                                       "description": "Write notes"},
+                        },
+                        {
+                            "kind": "prepared",
+                            "summary": "Updated index",
+                            "evidence": [{"source": "tasks", "source_id": "t2"}],
+                            "action": {"category": "file_write",
+                                       "description": "Update index"},
+                        },
+                    ],
+                }))
+                # Before execution: nothing claims Done.
+                self.assertNotIn("Done:", submit["final_response"])
+                self.assertIn("proactivity_finalize_report",
+                              submit["instruction"])
+                id1 = submit["execute_actions"][0]["id"]
+                id2 = submit["execute_actions"][1]["id"]
+
+                # First succeeds, second fails.
+                r1 = json.loads(rt.tool_resolve_pending(
+                    {"id": id1, "decision": "done"}))
+                r2 = json.loads(rt.tool_resolve_pending(
+                    {"id": id2, "decision": "failed"}))
+                self.assertEqual(r1["status"], "done")
+                self.assertEqual(r2["status"], "failed")
+
+                final = json.loads(rt.tool_finalize_report(
+                    {"report_id": submit["report_id"]}))
+                self.assertIn("Done: Wrote notes", final["final_response"])
+                self.assertIn("Could not run: Updated index",
+                              final["final_response"])
+            finally:
+                rt.close()
+
+    def test_dry_run_changed_does_not_write_follow_up_brief(self):
+        # Non-blocking nit from round 2: dry_run must write nothing.
+        fx = EngineFixture(dry_run=True)
+        try:
+            fx.state.set_watermark("fake", 1000.0)
+            adapter = fx.adapters["fake"]
+            adapter.set_item(make_item(ts=2000.0, title="Old title"))
+            brief = fx.engine.collect_brief("morning")
+            adapter.set_item(make_item(ts=2000.0, title="New title"))
+            report = fx.engine.submit_candidates("morning", [{
+                "kind": "information", "summary": "Deadline moved",
+                "evidence": [{"source": "fake", "source_id": "a1"}],
+            }], brief_id=brief["brief_id"])
+            self.assertEqual(len(report.changed), 1)
+            self.assertIsNone(report.follow_up_brief_id)
+        finally:
+            fx.cleanup()
+
+
+# ---------------------------------------------------------------- #28
+
+class LookbackUnverifiedLabelTests(unittest.TestCase):
+    def test_lookback_lines_carry_unverified_label_in_text_and_final_response(self):
+        # Issue #28: look-back candidates pass with verified=False and
+        # must be visibly labelled as conversation notes, not facts.
+        fx = EngineFixture()
+        try:
+            fx.state.record_session_end(
+                "sess-42", ended_ts=past_ts(3600),
+                context={"platform": "cli"})
+            brief = fx.engine.collect_brief("lookback")
+            report = fx.engine.submit_candidates("lookback", [{
+                "kind": "information",
+                "summary": "You promised Kim the receipts",
+                "session_id": "sess-42",
+            }], brief_id=brief["brief_id"],
+                delivery_mode="final_response")
+            self.assertIn("From our conversation (unverified): "
+                          "You promised Kim the receipts", report.text)
+            self.assertIn("From our conversation (unverified): "
+                          "You promised Kim the receipts",
+                          report.final_response)
+        finally:
+            fx.cleanup()
+
+    def test_source_verified_lines_do_not_carry_unverified_label(self):
+        fx = EngineFixture()
+        try:
+            fx.state.set_watermark("fake", 1000.0)
+            fx.adapters["fake"].set_item(make_item(ts=2000.0))
+            brief = fx.engine.collect_brief("morning")
+            report = fx.engine.submit_candidates("morning", [{
+                "kind": "information",
+                "summary": "Verified calendar change",
+                "evidence": [{"source": "fake", "source_id": "a1"}],
+            }], brief_id=brief["brief_id"],
+                delivery_mode="final_response")
+            self.assertNotIn("unverified", report.text.lower())
+            self.assertIn("Verified calendar change", report.final_response)
+        finally:
+            fx.cleanup()
+
+
+# ---------------------------------------------------------------- #29
+
+class ExpiredHeldResurfaceTests(unittest.TestCase):
+    def test_expired_held_item_resurfaces_after_source_recovers(self):
+        # Exact repro from issue #29: hold a candidate when fetch raises
+        # SourceUnavailable, run 3 looks so the hold expires, then
+        # restore fetch and collect a brief. The item must resurface
+        # while already-delivered sibling items stay deduped.
+        fx = EngineFixture()
+        try:
+            fx.engine.held_max_attempts = 3
+            fx.state.set_watermark("fake", 1000.0)
+            adapter = fx.adapters["fake"]
+            held_item = make_item(source_id="held-1", ts=2000.0,
+                                  title="Important flight")
+            ok_item = make_item(source_id="ok-2", ts=2500.0,
+                                title="Already seen sibling")
+            adapter.set_item(held_item)
+            adapter.set_item(ok_item)
+
+            orig_fetch = adapter.fetch
+
+            def flaky_fetch(source_id):
+                if source_id == "held-1":
+                    raise SourceUnavailable("temporary outage")
+                return orig_fetch(source_id)
+
+            adapter.fetch = flaky_fetch
+            brief1 = fx.engine.collect_brief("morning")
+            r1 = fx.engine.submit_candidates("morning", [
+                {"kind": "information", "summary": "Flight change",
+                 "evidence": [{"source": "fake", "source_id": "held-1"}]},
+                {"kind": "information", "summary": "Sibling update",
+                 "evidence": [{"source": "fake", "source_id": "ok-2"}]},
+            ], brief_id=brief1["brief_id"])
+            self.assertEqual(r1.held, 1)
+            self.assertEqual(r1.delivered, ["Sibling update"])
+            self.assertEqual(len(fx.state.list_held()), 1)
+
+            # Run 3 looks while held-1's fetch stays unavailable.
+            for win in ("afternoon", "evening", "morning"):
+                fx.engine.run_look(win, judge=lambda b: [])
+            self.assertEqual(fx.state.list_held(), [])
+
+            # Restore fetch and collect a fresh brief: held-1 resurfaces,
+            # ok-2 does not duplicate.
+            adapter.fetch = orig_fetch
+            resurfaced = fx.engine.collect_brief("afternoon")
+            ids = [i["source_id"] for i in resurfaced["items"]]
+            self.assertEqual(ids, ["held-1"])
+        finally:
+            fx.cleanup()
+
+
+# ---------------------------------------------------------------- #30
+
+class LookbackMonitorScriptTests(unittest.TestCase):
+    def test_register_creates_monitor_script_and_attaches_to_sweep(self):
+        # Issue #30: when a Hermes profile scripts dir is resolved,
+        # register_triggers writes proactivity-lookback-monitor.py into
+        # <HERMES_HOME>/scripts/ and attaches it via relative filename.
+        import subprocess
+        import sys
+        from proactivity.triggers import LOOKBACK_MONITOR_SCRIPT
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hermes_home = Path(tmp)
+            data_dir = hermes_home / "plugin-data" / "proactivity"
+            cfg = Config(data_dir=data_dir, idle_delay_minutes=30)
+            state = StateStore(cfg.state_db_path)
+
+            class ProfileCtx:
+                def __init__(self, d):
+                    self.state = type("S", (), {"data_dir": d})()
+                    self.calls = []
+
+                def dispatch_tool(self, name, args):
+                    self.calls.append(dict(args))
+                    if args.get("action") == "list":
+                        return json.dumps({"jobs": []})
+                    return json.dumps({"ok": True})
+
+            try:
+                ctx = ProfileCtx(data_dir)
+                _backend, _lines = register_triggers(ctx, cfg, state)
+                script = hermes_home / "scripts" / LOOKBACK_MONITOR_SCRIPT
+                self.assertTrue(script.is_file())
+
+                creates = {c["name"]: c for c in ctx.calls
+                           if c.get("action") == "create"}
+                sweep = creates["proactivity-lookback-sweep"]
+                self.assertEqual(sweep.get("monitor"), LOOKBACK_MONITOR_SCRIPT)
+                self.assertNotIn("monitor", creates["proactivity-look-morning"])
+
+                # No due sessions -> empty stdout, exit 0.
+                proc0 = subprocess.run(
+                    [sys.executable, str(script)],
+                    capture_output=True, text=True, check=True)
+                self.assertEqual(proc0.stdout, "")
+
+                # Due sessions -> sorted deterministic stdout.
+                state.record_session_end("sess-b", time.time() - 2400)
+                state.record_session_end("sess-a", time.time() - 2400)
+                state.record_session_end("sess-fresh", time.time() - 60)
+                proc1 = subprocess.run(
+                    [sys.executable, str(script)],
+                    capture_output=True, text=True, check=True)
+                self.assertEqual(proc1.stdout, "sess-a\nsess-b\n")
+
+                # Overdue session past retry bucket gets a retry marker so
+                # a failed agent run does not suppress forever.
+                state.record_session_end("sess-old", time.time() - 6000)
+                proc2 = subprocess.run(
+                    [sys.executable, str(script)],
+                    capture_output=True, text=True, check=True)
+                self.assertIn("sess-old retry:1", proc2.stdout)
+
+                # Once marked done, stdout returns to empty.
+                for sid in ("sess-a", "sess-b", "sess-old"):
+                    state.mark_lookback_done(sid)
+                proc3 = subprocess.run(
+                    [sys.executable, str(script)],
+                    capture_output=True, text=True, check=True)
+                self.assertEqual(proc3.stdout, "")
+            finally:
+                state.close()
+
+    def test_error_null_payload_is_not_treated_as_failure(self):
+        # Non-blocking nit from round 2: {"error": null} on success.
+        from proactivity.triggers import DispatchCronBackend
+        DispatchCronBackend._raise_for_error_payload(
+            json.dumps({"success": True, "error": None}))
+
+
+# ---------------------------------------------------------------- #31
+
+class AtomicPendingResolutionTests(unittest.TestCase):
+    def test_concurrent_two_store_approvals_only_one_wins(self):
+        # Issue #31: two independent StateStore instances on the same
+        # SQLite file (simulating gateway + CLI) racing to approve the
+        # same pending action must yield exactly one approval payload
+        # and one "already approved" error.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp))
+            rt1 = PluginRuntime(ctx=None, config=cfg)
+            rt2 = PluginRuntime(ctx=None, config=cfg)
+            try:
+                rt1.adapters["tasks"].upsert_task(
+                    {"id": "a1", "title": "Send contract", "status": "open"})
+                pid = rt1.state.add_pending(
+                    "send_message", "Send contract to Alex",
+                    {"category": "send_message", "description": "Send it"},
+                    evidence=[{"source": "tasks", "source_id": "a1"}])
+
+                # Synchronize both runtimes right after evidence verification
+                # so both enter the SQL transition simultaneously.
+                barrier = threading.Barrier(2)
+                orig1 = rt1._verify_pending_evidence
+                orig2 = rt2._verify_pending_evidence
+
+                def sync1(entry):
+                    res = orig1(entry)
+                    barrier.wait(timeout=5.0)
+                    return res
+
+                def sync2(entry):
+                    res = orig2(entry)
+                    barrier.wait(timeout=5.0)
+                    return res
+
+                rt1._verify_pending_evidence = sync1
+                rt2._verify_pending_evidence = sync2
+
+                results = []
+
+                def worker(rt):
+                    results.append(json.loads(rt.tool_resolve_pending(
+                        {"id": pid, "decision": "approve"})))
+
+                t1 = threading.Thread(target=worker, args=(rt1,))
+                t2 = threading.Thread(target=worker, args=(rt2,))
+                t1.start()
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+
+                winners = [r for r in results if r.get("status") == "approved"
+                           and "action" in r]
+                losers = [r for r in results if "error" in r]
+                self.assertEqual(len(winners), 1)
+                self.assertEqual(len(losers), 1)
+                self.assertIn("already approved", losers[0]["error"])
+            finally:
+                rt1.close()
+                rt2.close()
+
+    def test_atomic_decline_and_done_across_two_stores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            s1 = StateStore(db)
+            s2 = StateStore(db)
+            try:
+                p1 = s1.add_pending("send_message", "Msg 1", {"category": "send_message"})
+                self.assertTrue(s1.transition_pending_status(p1, "pending", "declined"))
+                self.assertFalse(s2.transition_pending_status(p1, "pending", "declined"))
+                self.assertFalse(s2.transition_pending_status(p1, "pending", "approved"))
+
+                p2 = s1.add_pending("file_write", "File 1", {"category": "file_write"})
+                self.assertTrue(s1.transition_pending_status(p2, "pending", "approved"))
+                self.assertTrue(s2.transition_pending_status(p2, "approved", "done"))
+                self.assertFalse(s1.transition_pending_status(p2, "approved", "done"))
+            finally:
+                s1.close()
+                s2.close()
 
 
 if __name__ == "__main__":
