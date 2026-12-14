@@ -577,6 +577,7 @@ class PluginRuntime:
     def _resolve_preference(self, entry: dict, decision: str) -> str:
         """Approve or decline a parked preference change in code, with
         no model turn, so /proactivity approve works on its own."""
+        self.refresh_preferences()
         pid = int(entry["id"])
         action = entry.get("action") or {}
         op = str(action.get("operation", ""))
@@ -621,6 +622,7 @@ class PluginRuntime:
         """Reverse an auto-tuned or approved preference change (issue
         #54). Without an id, the most recent active change. An undone
         change is not proposed again for 30 days."""
+        self.refresh_preferences()
         raw_id = (params or {}).get("id")
         active = self.state.list_preference_changes("active")
         if raw_id not in (None, ""):
@@ -652,6 +654,17 @@ class PluginRuntime:
         action = str(params["action"])
         value = str(params.get("value", ""))
         prefs = self.prefs_file.update(action, value)
+        # A tuned entry removed by hand counts as undone, so a later
+        # bare "undo" targets the change the user actually means.
+        reversed_op = {"remove_less": "add_less",
+                       "remove_never": "add_never"}.get(action)
+        if reversed_op and value.strip():
+            for ch in self.state.list_preference_changes("active"):
+                if ch["operation"] == reversed_op \
+                        and ch["value"].lower() == value.strip().lower():
+                    self.state.set_preference_change_status(
+                        ch["id"], "undone",
+                        cooldown_until=time.time() + TUNE_COOLDOWN_SECONDS)
         # Track permit grant/revoke timestamps for `/proactivity permits`
         # (issue #39).
         if action == "add_permit" and value.strip():
@@ -775,6 +788,8 @@ class PluginRuntime:
                 parts.append("filtered: " + ", ".join(counts))
             detail = " | ".join(parts) if parts else "nothing to surface"
             lines.append(f"- [{when}] {item['window']} look: {detail}")
+        if not timeline:
+            lines.append("- No looks recorded in this period.")
         changes = self.state.list_preference_changes(since_ts=since_ts)
         if changes:
             lines.append("Preference changes:")
@@ -789,8 +804,6 @@ class PluginRuntime:
                     f"- [{when}] #{ch['id']} {ch['operation']} "
                     f"{ch['value']!r}, {ch['origin']}, "
                     f"{verbs.get(ch['status'], ch['status'])}{why}")
-        if not timeline:
-            lines.append("- No looks recorded in this period.")
         return _json({
             "period": period,
             "looks": timeline,
