@@ -114,19 +114,32 @@ if __name__ == "__main__":
 
 _URGENT_MONITOR_TEMPLATE = '''"""Hermes cron monitor for proactivity-for-hermes urgent sweep (issue #35).
 
-Polls cheap local/remote fingerprints without waking an LLM. Prints a
-deterministic sorted list of unseen new items (empty stdout when none),
-so unchanged ticks cost zero tokens.
+Polls cheap local and remote fingerprints (tasks.json, IMAP STATUS
+UIDVALIDITY/UIDNEXT, and CalDAV PROPFIND getctag/getetag) without
+waking an LLM. Prints a deterministic sorted fingerprint (empty stdout
+when nothing changed), so unchanged ticks cost zero tokens.
+
+Note: Hermes sanitizes cron script environments by default; for IMAP
+and CalDAV monitoring, list their password_env variable names under
+terminal.env_passthrough in ~/.hermes/config.yaml.
 """
 
+import base64
 import hashlib
+import imaplib
 import json
+import os
+import re
 import sqlite3
 import sys
+import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 DB_PATH = Path({db_path!r})
 TASKS_PATH = Path({tasks_path!r})
+EMAIL_CFG = {email_cfg!r}
+CALENDAR_CFG = {calendar_cfg!r}
 
 
 def _load_known(conn):
@@ -146,6 +159,80 @@ def _load_known(conn):
     except sqlite3.OperationalError:
         pass
     return wm, seen, urgent_seen, handled
+
+
+def _fingerprint_imap(cfg):
+    host = cfg.get("host")
+    username = cfg.get("username")
+    password_env = cfg.get("password_env", "PROACTIVITY_IMAP_PASSWORD")
+    password = os.environ.get(password_env)
+    if not host or not username or password is None:
+        return None
+    port = int(cfg.get("port", 993))
+    folder = cfg.get("folder", "INBOX")
+    use_ssl = bool(cfg.get("use_ssl", True))
+    quoted = '"' + folder.replace("\\\\", "\\\\\\\\").replace('"', '\\\\"') + '"'
+    conn = None
+    try:
+        conn = (imaplib.IMAP4_SSL(host, port, timeout=10) if use_ssl
+                else imaplib.IMAP4(host, port, timeout=10))
+        conn.login(username, password)
+        status, data = conn.status(quoted, "(UIDVALIDITY UIDNEXT)")
+        if status != "OK" or not data:
+            return None
+        raw = b" ".join(d for d in data if isinstance(d, (bytes, bytearray))).decode(
+            "utf-8", errors="replace")
+        m_val = re.search(r"UIDVALIDITY\\s+(\\d+)", raw, re.IGNORECASE)
+        m_next = re.search(r"UIDNEXT\\s+(\\d+)", raw, re.IGNORECASE)
+        if m_val or m_next:
+            return f"email:{{m_val.group(1) if m_val else '0'}}:{{m_next.group(1) if m_next else '0'}}"
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+    return None
+
+
+def _fingerprint_caldav(cfg):
+    url = cfg.get("url")
+    username = cfg.get("username", "")
+    password_env = cfg.get("password_env", "PROACTIVITY_CALDAV_PASSWORD")
+    password = os.environ.get(password_env)
+    if not url or password is None:
+        return None
+    body = (
+        '<?xml version="1.0" encoding="utf-8" ?>'
+        '<D:propfind xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/">'
+        '<D:prop><CS:getctag/><D:getetag/></D:prop>'
+        '</D:propfind>'
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body,
+        headers={{"Content-Type": "application/xml; charset=utf-8", "Depth": "1"}},
+        method="PROPFIND",
+    )
+    if username:
+        token = base64.b64encode(f"{{username}}:{{password}}".encode()).decode()
+        req.add_unredirected_header("Authorization", f"Basic {{token}}")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            xml_text = resp.read().decode("utf-8", errors="replace")
+        root = ET.fromstring(xml_text)
+        tokens = []
+        for elem in root.iter():
+            tag = elem.tag.lower()
+            if (tag.endswith("getctag") or tag.endswith("getetag")) and elem.text:
+                tokens.append(f"{{tag.split('}}')[-1]}}={{elem.text.strip()}}")
+        if tokens:
+            digest = hashlib.sha256("\\n".join(sorted(set(tokens))).encode()).hexdigest()
+            return f"calendar:{{digest[:16]}}"
+    except Exception:
+        return None
+    return None
 
 
 def main() -> int:
@@ -191,6 +278,15 @@ def main() -> int:
                     lines.append(f"{{key}}:{{ch[:12]}}")
         except Exception:
             pass
+
+    if EMAIL_CFG:
+        fp = _fingerprint_imap(EMAIL_CFG)
+        if fp:
+            lines.append(fp)
+    if CALENDAR_CFG:
+        fp = _fingerprint_caldav(CALENDAR_CFG)
+        if fp:
+            lines.append(fp)
 
     lines.sort()
     if lines:
@@ -309,15 +405,46 @@ def ensure_urgent_monitor_script(
     config: Config, scripts_dir: Optional[Path],
 ) -> Optional[str]:
     """Write the urgent-lane monitor script into `<HERMES_HOME>/scripts/`
-    when `config.urgent["enabled"]` is True (issue #35)."""
+    when `config.urgent["enabled"]` is True (issue #35).
+
+    Embeds non-secret IMAP/CalDAV coordinates (never passwords — only
+    the password_env name) so the script can cheaply fingerprint mail
+    and calendar alongside local tasks.json.
+    """
     if scripts_dir is None or not config.urgent.get("enabled"):
         return None
     scripts_dir = Path(scripts_dir)
     scripts_dir.mkdir(parents=True, exist_ok=True)
     target = scripts_dir / URGENT_MONITOR_SCRIPT
+    raw_email = config.adapters.get("email")
+    email_cfg = None
+    if isinstance(raw_email, dict) and raw_email.get("host") \
+            and raw_email.get("username") \
+            and str(raw_email.get("type", "")).lower() not in ("mcp", "tool"):
+        email_cfg = {
+            "host": str(raw_email["host"]),
+            "port": int(raw_email.get("port", 993)),
+            "username": str(raw_email["username"]),
+            "folder": str(raw_email.get("folder", "INBOX")),
+            "password_env": str(raw_email.get(
+                "password_env", "PROACTIVITY_IMAP_PASSWORD")),
+            "use_ssl": bool(raw_email.get("use_ssl", True)),
+        }
+    raw_cal = config.adapters.get("calendar")
+    calendar_cfg = None
+    if isinstance(raw_cal, dict) and raw_cal.get("url") \
+            and str(raw_cal.get("type", "")).lower() not in ("mcp", "tool"):
+        calendar_cfg = {
+            "url": str(raw_cal["url"]),
+            "username": str(raw_cal.get("username", "")),
+            "password_env": str(raw_cal.get(
+                "password_env", "PROACTIVITY_CALDAV_PASSWORD")),
+        }
     content = _URGENT_MONITOR_TEMPLATE.format(
         db_path=str(config.state_db_path.resolve()),
         tasks_path=str(config.tasks_path.resolve()),
+        email_cfg=email_cfg,
+        calendar_cfg=calendar_cfg,
     )
     if not target.exists() or target.read_text(encoding="utf-8") != content:
         target.write_text(content, encoding="utf-8")

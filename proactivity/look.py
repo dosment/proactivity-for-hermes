@@ -70,12 +70,12 @@ def _format_line(line: str, verified: bool) -> str:
     return f"From our conversation (unverified): {line}"
 
 
-def _occurrence_start(item: Item) -> float:
+def _occurrence_start(item: Item, tz=None) -> float:
     """Stable occurrence timestamp for an upcoming item (issue #34)."""
     starts = item.payload.get("starts_at")
     if starts is not None:
         return float(starts)
-    due_ts = parse_due_timestamp(item.payload.get("due"))
+    due_ts = parse_due_timestamp(item.payload.get("due"), tz=tz)
     if due_ts is not None:
         return due_ts
     return float(item.timestamp)
@@ -165,7 +165,8 @@ class LookEngine:
                  held_max_attempts: int = 3,
                  lookahead_hours: Optional[dict] = None,
                  urgent_overrides_quiet_hours: bool = False,
-                 now_fn: Optional[Callable[[], datetime]] = None):
+                 now_fn: Optional[Callable[[], datetime]] = None,
+                 tz=None):
         self.state = state
         self.adapters = adapters
         self.preferences = preferences
@@ -179,6 +180,7 @@ class LookEngine:
         }
         self.urgent_overrides_quiet_hours = bool(urgent_overrides_quiet_hours)
         self._now_fn = now_fn or datetime.now
+        self._tz = tz
         # window -> brief_id, a convenience so submit can find the
         # persisted brief when the caller does not pass the id.
         self._window_briefs: dict[str, str] = {}
@@ -264,7 +266,7 @@ class LookEngine:
             for item in upcoming or []:
                 if self.state.is_handled(item.dedupe_key):
                     continue
-                occ_start = _occurrence_start(item)
+                occ_start = _occurrence_start(item, tz=self._tz)
                 pair = (item.dedupe_key, occ_start)
                 if pair in seen_pairs:
                     continue
@@ -295,6 +297,8 @@ class LookEngine:
                 "permits": sorted(self.preferences.permits),
             },
             "recent_feedback": self.state.recent_feedback(),
+            "approved_pending_execution": self.state.list_pending(
+                status="approved"),
         }
         if window == "lookback":
             brief["lookbacks"] = self.state.due_lookbacks(
@@ -537,9 +541,14 @@ class LookEngine:
         report.blocked_topics = blocked_topics
 
         # Issue #36: enforce volume dial in code (low level drops pure
-        # info without action/deadline and caps at top LOW_LEVEL_CAP).
+        # info without action/deadline, ranks decisions and deadlines
+        # ahead of lower-priority candidates, caps at LOW_LEVEL_CAP, and
+        # leaves capped candidates' evidence unseen so nothing is lost).
         surviving = passed_now + held_passed
+        capped_items: list[Item] = []
         if self.preferences.level == "low":
+            permits_preview = PermissionsGate(
+                self.state, self.preferences.permits)
             filtered: list[VerifiedCandidate] = []
             for vc in surviving:
                 c = vc.candidate
@@ -548,10 +557,25 @@ class LookEngine:
                     report.capped_by_level += 1
                 else:
                     filtered.append(vc)
-            if len(filtered) > LOW_LEVEL_CAP:
-                report.capped_by_level += len(filtered) - LOW_LEVEL_CAP
-                filtered = filtered[:LOW_LEVEL_CAP]
-            surviving = filtered
+
+            def _priority(vc: VerifiedCandidate) -> int:
+                c = vc.candidate
+                verdict, _r = permits_preview.classify(c)
+                if c.kind == "decision" or (c.action and verdict == "park"):
+                    return 0
+                if _has_deadline(c):
+                    return 1
+                return 2
+
+            # Python's sort is stable, preserving model order within each tier.
+            ranked = sorted(filtered, key=_priority)
+            if len(ranked) > LOW_LEVEL_CAP:
+                overflow = ranked[LOW_LEVEL_CAP:]
+                report.capped_by_level += len(overflow)
+                for vc in overflow:
+                    capped_items.extend(vc.candidate.evidence)
+                ranked = ranked[:LOW_LEVEL_CAP]
+            surviving = ranked
 
         # Persist newly held candidates (never in dry-run). This is
         # safe even if delivery later fails: nothing was delivered,
@@ -740,12 +764,25 @@ class LookEngine:
                 if item.dedupe_key in urgent_delivered_keys:
                     self.state.mark_seen(item)
         else:
+            delivered_keys = {
+                i.dedupe_key
+                for v in verdicts
+                for i in v.candidate.evidence
+            }
+            capped_only_items = [
+                i for i in capped_items if i.dedupe_key not in delivered_keys
+            ]
+            capped_keys = {i.dedupe_key for i in capped_only_items}
             for item in items:
-                self.state.mark_seen(item)
+                if item.dedupe_key not in capped_keys:
+                    self.state.mark_seen(item)
             for name, ts in watermarks.items():
                 self.state.set_watermark(name, ts)
+            for item in capped_only_items:
+                self.state.rewind_watermark(item.source, item.timestamp - 1e-3)
             for u_item, occ_start in upcoming_pairs:
-                self.state.mark_upcoming_seen(u_item.dedupe_key, occ_start)
+                if u_item.dedupe_key not in capped_keys:
+                    self.state.mark_upcoming_seen(u_item.dedupe_key, occ_start)
             if window == "lookback":
                 for session_id in lookback_ids or []:
                     self.state.mark_lookback_done(session_id)

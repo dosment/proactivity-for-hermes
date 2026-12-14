@@ -96,6 +96,7 @@ directory to override defaults:
 {
   "look_times": {"morning": "07:00", "afternoon": "13:00", "evening": "19:00"},
   "lookahead_hours": {"morning": 36, "afternoon": 0, "evening": 30},
+  "timezone": "",
   "urgent": {"enabled": false, "interval_minutes": 15, "override_quiet_hours": false},
   "idle_delay_minutes": 30,
   "delivery_route": "chat",
@@ -156,10 +157,24 @@ directory to override defaults:
   plugins:
     entries:
       proactivity:
+        allow_gateway_injection: true   # lets /proactivity approve queue execution turns on gateway chats
         mcp_allowlist:
           - google-calendar
           - gmail
   ```
+
+- **Urgent lane (`urgent.enabled: true`):** `proactivity-urgent-monitor.py`
+  fingerprints `tasks.json`, IMAP (`STATUS UIDVALIDITY UIDNEXT`), and
+  CalDAV (`PROPFIND getctag/getetag`). Because Hermes sanitizes cron
+  script environments, add `PROACTIVITY_IMAP_PASSWORD` and/or
+  `PROACTIVITY_CALDAV_PASSWORD` to `terminal.env_passthrough` in
+  `~/.hermes/config.yaml` if you want the urgent monitor to watch
+  remote IMAP/CalDAV sources (MCP/tool connectors are checked by
+  scheduled looks, not the standalone urgent monitor script).
+- **Timezone (`timezone`):** Optional IANA zone name (e.g.
+  `"America/Chicago"`). Defaults to the host's local timezone for
+  interpreting date-only due dates (`YYYY-MM-DD`), all-day `VALUE=DATE`
+  calendar events, and floating times in look-ahead windows.
 
   Example `config.json` snippets for Google Calendar and Gmail via MCP:
 
@@ -231,7 +246,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-161 tests, all passing. The suite covers dedupe and watermark
+165 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume, all three adapters (with
 fakes for IMAP and CalDAV), delivery routing and retry, a
 registration smoke test against a fake Hermes context, and a

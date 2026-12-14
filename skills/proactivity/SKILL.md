@@ -153,6 +153,12 @@ On a successful approve the tool returns the action payload: execute
 it with your own tools, then call again with decision `done` (or
 `failed` if execution fails).
 
+If the user approved an action via `/proactivity approve <id>` (or
+`/proactivity decide`) and says "run #<id>" — or if a look's brief lists
+`approved_pending_execution` — call `proactivity_list_pending` with
+`status: "approved"`, execute the approved action with your tools, and
+close it via `proactivity_resolve_pending` (`done` or `failed`).
+
 ## Steering & feedback
 
 When the user says things like "stop telling me about X", "pause until

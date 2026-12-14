@@ -105,9 +105,13 @@ def register(ctx):
             ["report_id"], wrap(runtime.tool_finalize_report)),
         _tool(
             "proactivity_list_pending",
-            "List actions parked by the permissions gate that are "
-            "waiting for the user's decision.",
-            {}, [], wrap(runtime.tool_list_pending)),
+            "List actions parked by the permissions gate. Defaults to "
+            "status='pending'; pass status='approved' to inspect "
+            "slash-approved actions awaiting execution.",
+            {"status": {"type": "string",
+                        "enum": ["pending", "approved", "declined",
+                                 "done", "failed"]}},
+            [], wrap(runtime.tool_list_pending)),
         _tool(
             "proactivity_resolve_pending",
             "Record the user's decision on a pending action: approve "

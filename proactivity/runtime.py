@@ -68,6 +68,7 @@ class PluginRuntime:
             lookahead_hours=self.config.lookahead_hours,
             urgent_overrides_quiet_hours=bool(
                 self.config.urgent.get("override_quiet_hours", False)),
+            tz=self.config.timezone or None,
         )
         self.cron_backend = None
         self.cron_lines: list[str] = []
@@ -202,7 +203,8 @@ class PluginRuntime:
         return _json({"ok": True, "task": saved})
 
     def tool_list_pending(self, params: dict) -> str:
-        return _json({"pending": self.state.list_pending()})
+        status = str((params or {}).get("status", "pending")).strip().lower()
+        return _json({"pending": self.state.list_pending(status=status)})
 
     def _verify_pending_evidence(self, entry: dict) -> Optional[str]:
         """Re-check a parked action's evidence against its sources.
@@ -467,6 +469,45 @@ class PluginRuntime:
         ]
         return "\n".join(lines)
 
+    def _slash_approve(self, pending_id: int) -> str:
+        """Approve a pending action from a slash command (issue #38).
+
+        A slash command does not run an LLM turn, so after approving we
+        try `ctx.inject_message` to queue an agent turn that executes
+        the action and resolves it done/failed. When injection is not
+        available (or denied), return clear plain text so the user knows
+        how to trigger execution instead of showing agent-facing tool JSON.
+        """
+        raw = json.loads(self.tool_resolve_pending(
+            {"id": pending_id, "decision": "approve"}))
+        if "error" in raw:
+            return f"Could not approve #{pending_id}: {raw['error']}"
+        entry = self.state.get_pending(pending_id)
+        summary = entry["summary"] if entry else f"action #{pending_id}"
+        injected = False
+        inject_fn = getattr(self.ctx, "inject_message", None) \
+            if self.ctx is not None else None
+        if callable(inject_fn):
+            prompt = (
+                f"Execute approved proactivity action #{pending_id} "
+                f"({summary}): read its action payload from "
+                f"proactivity_list_pending(status='approved'), run it "
+                f"with your tools, then call proactivity_resolve_pending("
+                f"id={pending_id}, decision='done') (or 'failed' if "
+                f"execution fails)."
+            )
+            try:
+                injected = bool(inject_fn(prompt))
+            except Exception as exc:
+                self.state.log("warning", "slash_approve_inject_failed",
+                               f"#{pending_id}: {exc}")
+                injected = False
+        if injected:
+            return (f"Approved #{pending_id} ({summary}). "
+                    "Queued an agent turn to run it.")
+        return (f"Approved #{pending_id} ({summary}). "
+                f"Say 'run #{pending_id}' in chat to execute it.")
+
     def _interactive_decide(self) -> str:
         """Use Hermes `ctx.ask_choice` inside a sync slash-command
         handler to approve or decline a pending action in one step
@@ -498,9 +539,12 @@ class PluginRuntime:
                 {"value": "cancel", "label": "Cancel"},
             ],
         )
-        if action not in ("approve", "decline"):
-            return "Cancelled."
-        return self.tool_resolve_pending({"id": int(picked), "decision": action})
+        if action == "approve":
+            return self._slash_approve(int(picked))
+        if action == "decline":
+            return self.tool_resolve_pending(
+                {"id": int(picked), "decision": "decline"})
+        return "Cancelled."
 
     # -- slash command -----------------------------------------------------------
 
@@ -517,9 +561,8 @@ class PluginRuntime:
                 return self._interactive_decide()
             if cmd == "approve":
                 if not rest.strip().isdigit():
-                    return _json({"error": "Usage: /proactivity approve <id>"})
-                return self.tool_resolve_pending(
-                    {"id": int(rest.strip()), "decision": "approve"})
+                    return "Usage: /proactivity approve <id>"
+                return self._slash_approve(int(rest.strip()))
             if cmd == "decline":
                 if not rest.strip().isdigit():
                     return _json({"error": "Usage: /proactivity decline <id>"})
