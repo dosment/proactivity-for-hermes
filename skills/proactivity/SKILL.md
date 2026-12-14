@@ -39,8 +39,10 @@ The submit report is not just a receipt:
   decision `done` for its id. Never tell the user something is done
   before you have run it and marked it done.
 - `changed`: candidates whose evidence changed while you were judging.
-  Each comes with `fresh_items`. Resubmit each once, rebuilt from the
-  fresh facts; do not resubmit a second time.
+  Each comes with `fresh_items`, and the report's `follow_up_brief_id`
+  names a one-shot brief holding those fresh items. Resubmit each
+  once, rebuilt from the fresh facts, passing that brief_id; do not
+  resubmit a second time.
 - `rejected`: candidates refused because their evidence did not
   resolve or was missing. Do not resubmit them as-is.
 - Held candidates (a source was unreachable) are kept by the plugin
