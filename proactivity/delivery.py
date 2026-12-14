@@ -15,10 +15,16 @@ for scheduled looks is the cron job's deliver target.
 Delivery gets exactly one retry. After that the message is not recorded
 as delivered and waits for the next look, per the design's failure
 behavior.
+
+Note: because live-chat delivery goes through ctx.post_message, Hermes
+reports this plugin as in-process only; it cannot run under
+plugins.isolation: host (issue #24). Scheduled looks are unaffected:
+they deliver through the cron job's final response and target.
 """
 
 from __future__ import annotations
 
+import time
 from typing import Callable, Optional
 
 Transport = Callable[[str, Optional[str]], None]
@@ -52,11 +58,15 @@ def hermes_transport(ctx) -> Transport:
 
 class DeliveryRouter:
     def __init__(self, transport: Transport, route: str = "chat",
-                 channel: str = "", dry_run: bool = False):
+                 channel: str = "", dry_run: bool = False,
+                 on_error: Optional[Callable[[str], None]] = None):
         self.transport = transport
         self.route = route
         self.channel = channel or None
         self.dry_run = dry_run
+        # Optional sink for transport failures (the runtime wires this
+        # to the run log; issue #25: failures were swallowed silently).
+        self.on_error = on_error
         # In dry-run mode everything is recorded here and nothing is sent.
         self.dry_run_log: list[tuple[str, Optional[str]]] = []
 
@@ -81,10 +91,15 @@ class DeliveryRouter:
 
     def _send_with_retry(self, text: str,
                          target: Optional[str]) -> bool:
-        for _attempt in range(2):
+        for attempt in range(2):
             try:
                 self.transport(text, target)
                 return True
-            except Exception:
-                continue
+            except Exception as exc:
+                if self.on_error is not None:
+                    self.on_error(
+                        f"delivery to {target or 'chat'} failed "
+                        f"(attempt {attempt + 1}): {exc}")
+                if attempt == 0:
+                    time.sleep(0.05)  # brief backoff before the one retry
         return False

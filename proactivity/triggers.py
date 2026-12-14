@@ -8,20 +8,30 @@ therefore puts registration behind the CronBackend interface:
                         model-facing `cronjob_manage` tool (the name in
                         the current Hermes docs, checked 2026-12-14;
                         older installs may call it `cronjob`, so that
-                        name is tried as a fallback). Each look becomes
-                        a cron job whose prompt tells the fresh session
-                        to run the collect, judge, submit flow with this
-                        plugin's tools and bundled skill, then return
-                        the report's final_response verbatim: a cron run
-                        has no conversation for ctx.post_message to post
-                        into, so Hermes delivers the job's final
-                        response to its deliver target instead.
+                        name is tried as a fallback). Jobs are
+                        reconciled, not just created (issue #8): a job
+                        whose schedule, prompt, or deliver target no
+                        longer matches the config is updated, stale
+                        proactivity-* jobs are removed, and if the job
+                        list cannot be read at all, nothing is created,
+                        because creating blind is how duplicates happen.
   ManifestCronBackend   fallback. Writes cron-jobs.json into the plugin
                         data directory describing the same jobs, and
                         logs that an operator (or the agent in a normal
                         session) still needs to create them. Nothing is
                         silently half-registered: the status tool
                         reports which backend is active.
+
+Delivery targets: Hermes cron accepts comma-combined deliver targets
+(for example "origin,telegram"), so the `both` route maps to
+"origin,<channel>" on the job itself. Jobs preload the qualified
+proactivity skill (issue #21) and are continuable, so a reply to a
+"Decision needed" message lands in a session that has the context.
+
+The look-back sweep additionally carries a cron `monitor` pre-check
+naming the proactivity_lookback_due tool, and its prompt checks that
+tool first and goes silent when nothing is due, so an empty tick costs
+as little as Hermes allows (issue #3).
 
 The look prompts are deliberately thin. All deterministic work happens
 inside the plugin tools; the cron session contributes only judgment.
@@ -35,39 +45,54 @@ from typing import Optional
 
 from .config import Config, cron_expression
 
+SKILL_NAME = "proactivity:proactivity"
+
 LOOK_PROMPT = (
-    "Run the proactivity {window} look now. Follow the proactivity "
-    "skill: call proactivity_collect_brief with window \"{window}\", "
-    "judge the briefed items against the preferences in the brief, and "
-    "call proactivity_submit_candidates with your candidates as JSON "
-    "and delivery_mode \"final_response\". Then make your final "
-    "response exactly the report's final_response field, verbatim, "
-    "with nothing added: it is either the gated message for the user "
-    "or [SILENT], which Hermes treats as send nothing."
+    "Run the proactivity {window} look now, following the "
+    "proactivity:proactivity skill: call proactivity_collect_brief "
+    "with window \"{window}\", judge the briefed items against the "
+    "preferences in the brief, and call proactivity_submit_candidates "
+    "with the brief_id from the brief, your candidates as JSON, and "
+    "delivery_mode \"final_response\". If the report lists "
+    "execute_actions, run each one with your tools and then call "
+    "proactivity_resolve_pending with decision \"done\" for its id. "
+    "If the report lists changed candidates, resubmit each once with "
+    "its fresh_items as the evidence. Then make your final response "
+    "exactly the report's final_response field, verbatim, with "
+    "nothing added: it is either the gated message for the user or "
+    "[SILENT], which Hermes treats as send nothing."
 )
 
 LOOKBACK_PROMPT = (
-    "Run the proactivity look-back now. Follow the proactivity skill: "
-    "call proactivity_collect_brief with window \"lookback\", review "
-    "the finished conversations in the brief for carry-forwards (open "
-    "loops, promises, things worth watching), and call "
-    "proactivity_submit_candidates with window \"lookback\", your "
-    "candidates as JSON, and delivery_mode \"final_response\". Then "
-    "make your final response exactly the report's final_response "
-    "field, verbatim, with nothing added."
+    "Run the proactivity look-back now. First call "
+    "proactivity_lookback_due: if it reports zero due sessions, "
+    "respond [SILENT] and stop. Otherwise, following the "
+    "proactivity:proactivity skill, call proactivity_collect_brief "
+    "with window \"lookback\", read each finished conversation with "
+    "session_search, review it for carry-forwards (open loops, "
+    "promises, things worth watching), and call "
+    "proactivity_submit_candidates with window \"lookback\", the "
+    "brief_id, your candidates as JSON (cite each candidate's "
+    "session_id), and delivery_mode \"final_response\". If the report "
+    "lists execute_actions, run each one and mark it done via "
+    "proactivity_resolve_pending. Then make your final response "
+    "exactly the report's final_response field, verbatim, with "
+    "nothing added."
 )
 
 
 def desired_jobs(config: Config) -> list[dict]:
     """The cron jobs this plugin wants to exist, as plain dicts."""
     # Hermes delivers a cron job's final response to its deliver
-    # target. A channel route names that target directly (for example
-    # "telegram" or "discord:#channel"); chat and both leave the
-    # default (origin chat on messaging, local files on CLI), since
-    # one job carries one target.
-    deliver = config.delivery_channel \
-        if config.delivery_route == "channel" and config.delivery_channel \
-        else None
+    # target, and targets combine with commas (issue #8): the channel
+    # route names the channel, both is origin plus the channel, and
+    # chat leaves the job default (Hermes' home-channel fallback when
+    # no origin conversation exists).
+    deliver = None
+    if config.delivery_route == "channel" and config.delivery_channel:
+        deliver = config.delivery_channel
+    elif config.delivery_route == "both" and config.delivery_channel:
+        deliver = f"origin,{config.delivery_channel}"
     jobs = []
     for window, hhmm in config.look_times.items():
         jobs.append({
@@ -76,15 +101,25 @@ def desired_jobs(config: Config) -> list[dict]:
             "prompt": LOOK_PROMPT.format(window=window),
             "window": window,
             "deliver": deliver,
+            "skills": [SKILL_NAME],
+            "continuable": True,
+            "wrap_response": "off",
         })
     jobs.append({
         "name": "proactivity-lookback-sweep",
-        # Every 15 minutes; the sweep itself is cheap and usually finds
-        # nothing due.
+        # Every 15 minutes; the monitor pre-check and the due-check
+        # prompt keep empty ticks from burning a real look.
         "schedule": "*/15 * * * *",
         "prompt": LOOKBACK_PROMPT,
         "window": "lookback",
         "deliver": deliver,
+        "skills": [SKILL_NAME],
+        "continuable": True,
+        "wrap_response": "off",
+        # Hermes cron monitor pre-check: only wake the model when a
+        # look-back is actually due (issue #3).
+        "monitor": {"tool": "proactivity_lookback_due",
+                    "condition": "due > 0"},
     })
     return jobs
 
@@ -95,10 +130,39 @@ class CronBackend:
         raise NotImplementedError
 
 
+def _parse_job_list(result) -> Optional[dict]:
+    """Parse a cronjob list result into {name: job}. None when the
+    result is not structured enough to reconcile against."""
+    text = result if isinstance(result, str) else json.dumps(result)
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    jobs = None
+    if isinstance(data, dict):
+        if isinstance(data.get("jobs"), list):
+            jobs = data["jobs"]
+        elif isinstance(data.get("result"), dict) \
+                and isinstance(data["result"].get("jobs"), list):
+            jobs = data["result"]["jobs"]
+    elif isinstance(data, list):
+        jobs = data
+    if jobs is None:
+        return None
+    out = {}
+    for job in jobs:
+        if isinstance(job, dict) and job.get("name"):
+            out[job["name"]] = job
+    return out
+
+
 class DispatchCronBackend(CronBackend):
     # Current Hermes docs name the tool cronjob_manage; older installs
     # exposed it as cronjob. Try the documented name first.
     TOOL_NAMES = ("cronjob_manage", "cronjob")
+    # Fields a Hermes version might not accept on create/update; a
+    # rejection mentioning arguments drops them and retries once.
+    OPTIONAL_FIELDS = ("skills", "continuable", "wrap_response", "monitor")
 
     def __init__(self, ctx):
         self.ctx = ctx
@@ -121,31 +185,108 @@ class DispatchCronBackend(CronBackend):
             raise last_exc
         raise RuntimeError("no cron management tool answered")
 
-    def register(self, jobs: list[dict]) -> list[str]:
-        lines = []
-        existing = set()
+    def _call(self, args: dict):
+        """Dispatch one create/update/remove, retrying once without
+        the optional fields if the tool rejects the arguments."""
         try:
-            listed = self._dispatch({"action": "list"})
-            text = listed if isinstance(listed, str) else json.dumps(listed)
-            for job in jobs:
-                if job["name"] in text:
-                    existing.add(job["name"])
+            return self._dispatch(args)
         except Exception:
-            existing = set()
+            trimmed = {k: v for k, v in args.items()
+                       if k not in self.OPTIONAL_FIELDS}
+            if len(trimmed) == len(args):
+                raise
+            return self._dispatch(trimmed)
+
+    @staticmethod
+    def _job_args(action: str, job: dict, existing: Optional[dict]) -> dict:
+        args = {
+            "action": action,
+            "name": job["name"],
+            "schedule": job["schedule"],
+            "prompt": job["prompt"],
+        }
+        if job.get("deliver"):
+            args["deliver"] = job["deliver"]
+        for key in DispatchCronBackend.OPTIONAL_FIELDS:
+            if key in job:
+                args[key] = job[key]
+        if existing:
+            for key in ("job_id", "id"):
+                if existing.get(key):
+                    args[key] = existing[key]
+                    break
+        return args
+
+    @staticmethod
+    def _differs(existing: dict, job: dict) -> bool:
+        if str(existing.get("schedule", "")) != job["schedule"]:
+            return True
+        if str(existing.get("prompt", "")) != job["prompt"]:
+            return True
+        current = existing.get("deliver") or None
+        return current != (job.get("deliver") or None)
+
+    def register(self, jobs: list[dict]) -> list[str]:
+        # If the list cannot be read, creating blind would duplicate
+        # every job on every restart (issue #8). Raise instead; the
+        # caller falls back to the manifest backend.
+        listed = self._dispatch({"action": "list"})
+        existing = _parse_job_list(listed)
+        if existing is None:
+            # Unstructured answer: spot names in the raw text. Presence
+            # can be confirmed this way, differences cannot.
+            text = listed if isinstance(listed, str) else json.dumps(listed)
+            existing = {job["name"]: None for job in jobs
+                        if job["name"] in text}
+        lines: list[str] = []
+        failures = 0
+        handled = 0
+        desired_names = {job["name"] for job in jobs}
         for job in jobs:
-            if job["name"] in existing:
+            current = existing.get(job["name"], False)
+            if current is None:  # spotted in text output only
                 lines.append(f"cron job present: {job['name']}")
+                handled += 1
                 continue
-            args = {
-                "action": "create",
-                "name": job["name"],
-                "schedule": job["schedule"],
-                "prompt": job["prompt"],
-            }
-            if job.get("deliver"):
-                args["deliver"] = job["deliver"]
-            self._dispatch(args)
-            lines.append(f"cron job created: {job['name']}")
+            if current is False:
+                try:
+                    self._call(self._job_args("create", job, None))
+                    lines.append(f"cron job created: {job['name']}")
+                except Exception as exc:
+                    failures += 1
+                    lines.append(
+                        f"cron job FAILED: {job['name']}: {exc}")
+                handled += 1
+                continue
+            if self._differs(current, job):
+                try:
+                    self._call(self._job_args("update", job, current))
+                    lines.append(f"cron job updated: {job['name']}")
+                except Exception as exc:
+                    failures += 1
+                    lines.append(
+                        f"cron job update FAILED: {job['name']}: {exc}")
+            else:
+                lines.append(f"cron job present: {job['name']}")
+            handled += 1
+        for name, current in existing.items():
+            if name.startswith("proactivity-") \
+                    and name not in desired_names \
+                    and isinstance(current, dict):
+                try:
+                    args = {"action": "remove", "name": name}
+                    for key in ("job_id", "id"):
+                        if current.get(key):
+                            args[key] = current[key]
+                            break
+                    self._call(args)
+                    lines.append(f"cron job removed (stale): {name}")
+                except Exception as exc:
+                    lines.append(
+                        f"cron job remove FAILED: {name}: {exc}")
+        if failures and handled == failures:
+            raise RuntimeError(
+                f"every cron job operation failed ({failures})")
         return lines
 
 

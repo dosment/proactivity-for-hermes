@@ -7,17 +7,23 @@ a fresh install. The file holds a list of tasks:
               "status": "open", "due": "2027-01-15",
               "updated_at": 1797000000.0, "notes": ""}]}
 
-`updated_at` is epoch seconds and drives poll(since).
+`updated_at` is epoch seconds and drives poll(since). A hand-written
+entry without `updated_at` falls back to the file's modification time
+(issue #16), so hand edits are still picked up. A malformed file raises
+SourceUnavailable (issue #9) instead of crashing the look, and writes
+are atomic (issue #25).
 """
 
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Optional
 
-from .base import Item, SourceAdapter
+from .base import Item, SourceAdapter, SourceUnavailable
 
 
 class TasksAdapter(SourceAdapter):
@@ -28,23 +34,45 @@ class TasksAdapter(SourceAdapter):
 
     # -- store helpers ------------------------------------------------------
 
-    def _read(self) -> list[dict]:
+    def _read(self) -> tuple[list[dict], float]:
+        """Returns (tasks, file_mtime)."""
         if not self.path.exists():
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(json.dumps({"tasks": []}), encoding="utf-8")
-            return []
-        data = json.loads(self.path.read_text(encoding="utf-8"))
-        return list(data.get("tasks", []))
+            return [], 0.0
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise SourceUnavailable(
+                f"tasks file is not valid JSON: {exc}") from exc
+        if not isinstance(data, dict) \
+                or not isinstance(data.get("tasks", []), list):
+            raise SourceUnavailable("tasks file has an unexpected shape")
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        return list(data.get("tasks", [])), mtime
 
     def _write(self, tasks: list[dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps({"tasks": tasks}, indent=2), encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.path.parent), prefix=".tasks-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"tasks": tasks}, indent=2))
+            os.replace(tmp_name, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def upsert_task(self, task: dict) -> dict:
-        """Create or update a task, stamping updated_at. Used by installs
-        and tests that manage the local store directly."""
-        tasks = self._read()
+        """Create or update a task, stamping updated_at. Used by the
+        proactivity_upsert_task tool, installs, and tests."""
+        tasks, _mtime = self._read()
         task = dict(task)
         task["updated_at"] = time.time()
         for i, existing in enumerate(tasks):
@@ -56,13 +84,19 @@ class TasksAdapter(SourceAdapter):
         self._write(tasks)
         return task
 
+    def list_tasks(self) -> list[dict]:
+        tasks, _mtime = self._read()
+        return tasks
+
     # -- adapter interface ----------------------------------------------------
 
-    def _to_item(self, task: dict) -> Item:
+    def _to_item(self, task: dict, file_mtime: float = 0.0) -> Item:
+        updated = task.get("updated_at")
+        ts = float(updated) if updated is not None else float(file_mtime)
         return Item(
             source=self.name,
             source_id=str(task["id"]),
-            timestamp=float(task.get("updated_at", 0.0)),
+            timestamp=ts,
             kind="task",
             payload={
                 "title": task.get("title", ""),
@@ -73,11 +107,13 @@ class TasksAdapter(SourceAdapter):
         )
 
     def poll(self, since: float) -> list[Item]:
-        return [self._to_item(t) for t in self._read()
-                if float(t.get("updated_at", 0.0)) > since]
+        tasks, mtime = self._read()
+        return [self._to_item(t, mtime) for t in tasks
+                if self._to_item(t, mtime).timestamp > since]
 
     def fetch(self, source_id: str) -> Optional[Item]:
-        for task in self._read():
+        tasks, mtime = self._read()
+        for task in tasks:
             if str(task.get("id")) == source_id:
-                return self._to_item(task)
+                return self._to_item(task, mtime)
         return None
