@@ -23,6 +23,7 @@ unless the user was actually told about the outage.
 from __future__ import annotations
 
 import re
+import socket
 from datetime import datetime
 from typing import Any, Optional
 
@@ -95,10 +96,18 @@ def classify_error(exc: BaseException) -> tuple[str, str]:
         for pattern, code in patterns:
             if re.search(pattern, text):
                 return cls, code
-    if isinstance(exc, TimeoutError):
-        return "network", "timeout"
-    if isinstance(exc, (ConnectionError, OSError)):
-        return "network", "connection"
+    # Adapters wrap the original error (`raise SourceUnavailable(...)
+    # from exc`), so look at the cause too. PermissionError is an
+    # OSError but never a network problem (Hermes's MCP allowlist
+    # raises it); only connection and resolver errors count as network.
+    for err in (exc, exc.__cause__):
+        if isinstance(err, PermissionError):
+            return "auth", "permission_denied"
+    for err in (exc, exc.__cause__):
+        if isinstance(err, TimeoutError):
+            return "network", "timeout"
+        if isinstance(err, (ConnectionError, socket.gaierror)):
+            return "network", "connection"
     return "other", "unclassified"
 
 
@@ -109,7 +118,7 @@ def display_name(source: str) -> str:
 def _when(ts: float, tz=None) -> str:
     dt = datetime.fromtimestamp(ts, tz=tz) if tz is not None \
         else datetime.fromtimestamp(ts)
-    return dt.strftime("%a %b %d, %H:%M").replace(" 0", " ")
+    return f"{dt.strftime('%a %b')} {dt.day}, {dt.strftime('%H:%M')}"
 
 
 def is_failing(row: Optional[dict[str, Any]]) -> bool:
