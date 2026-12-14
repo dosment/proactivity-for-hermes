@@ -209,7 +209,8 @@ directory to override defaults:
 - **Timezone (`timezone`):** Optional IANA zone name (e.g.
   `"America/Chicago"`). Defaults to the host's local timezone for
   interpreting date-only due dates (`YYYY-MM-DD`), all-day `VALUE=DATE`
-  calendar events, and floating times in look-ahead windows.
+  calendar events, and floating times in look-ahead windows, and pins
+  the plugin's Hermes cron jobs to that timezone when set.
 
   Example `config.json` snippets for Google Calendar and Gmail via MCP:
 
@@ -281,7 +282,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-190 tests, all passing. The suite covers dedupe and watermark
+194 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume, all three adapters (with
 fakes for IMAP and CalDAV), delivery routing and retry, a
 registration smoke test against a fake Hermes context, and a

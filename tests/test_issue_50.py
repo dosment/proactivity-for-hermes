@@ -4,6 +4,7 @@ in-turn proactivity skill guidance, and prepared-work artifacts."""
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -327,6 +328,147 @@ class SkillGuidanceTests(unittest.TestCase):
         self.assertIn("## In-turn proactivity", text)
         self.assertIn("save_memory", text)
         self.assertIn("artifacts/", text)
+
+
+class HermesReviewFixesTests(unittest.TestCase):
+    def test_resolve_scripts_dir_ignores_unrelated_hermes_home(self):
+        from unittest import mock
+        from proactivity.triggers import resolve_scripts_dir
+
+        with tempfile.TemporaryDirectory() as fake_home, \
+                tempfile.TemporaryDirectory() as test_data:
+            cfg = Config(data_dir=Path(test_data))
+            with mock.patch.dict(
+                    os.environ, {"HERMES_HOME": fake_home}, clear=False):
+                # Standalone temp data_dir outside HERMES_HOME must NOT
+                # resolve to $HERMES_HOME/scripts.
+                self.assertIsNone(resolve_scripts_dir(None, cfg))
+                # A data_dir under HERMES_HOME DOES resolve to scripts/.
+                inside = Config(data_dir=Path(fake_home) / "custom-data")
+                self.assertEqual(
+                    resolve_scripts_dir(None, inside),
+                    Path(fake_home).resolve() / "scripts")
+                # A profile ctx.state.data_dir under plugin-data resolves
+                # to its own profile's scripts/ regardless of HERMES_HOME.
+                profile_ctx = SimpleNamespace(
+                    state=SimpleNamespace(
+                        data_dir=str(Path(test_data) / "plugin-data" / "p")))
+                self.assertEqual(
+                    resolve_scripts_dir(profile_ctx, cfg),
+                    Path(test_data) / "scripts")
+
+    def test_cron_jobs_receive_and_reconcile_config_timezone(self):
+        from proactivity.triggers import DispatchCronBackend, desired_jobs
+
+        cfg = Config(data_dir=Path("/tmp/unused"), timezone="America/Chicago")
+        jobs = desired_jobs(cfg)
+        self.assertTrue(all(j.get("timezone") == "America/Chicago" for j in jobs))
+
+        # Matching timezone -> no update needed
+        existing = {
+            "name": jobs[0]["name"],
+            "schedule": jobs[0]["schedule"],
+            "prompt": jobs[0]["prompt"],
+            "deliver": "local",
+            "timezone": "America/Chicago",
+        }
+        self.assertFalse(DispatchCronBackend._differs(existing, jobs[0]))
+
+        # Changed timezone -> differs
+        existing_utc = dict(existing, timezone="UTC")
+        self.assertTrue(DispatchCronBackend._differs(existing_utc, jobs[0]))
+
+        # Clearing config.timezone -> differs and sends timezone="" to unpin
+        cfg_clear = Config(data_dir=Path("/tmp/unused"), timezone="")
+        job_clear = desired_jobs(cfg_clear)[0]
+        self.assertNotIn("timezone", job_clear)
+        self.assertTrue(DispatchCronBackend._differs(existing, job_clear))
+        upd_args = DispatchCronBackend._job_args("update", job_clear, existing)
+        self.assertEqual(upd_args.get("timezone"), "")
+
+    def test_upsert_task_merges_partial_updates_and_preserves_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            rt = PluginRuntime(_FakeCtx(data_dir), config=Config.load(data_dir))
+            try:
+                created = json.loads(rt.tool_upsert_task({
+                    "id": "t-partial",
+                    "title": "Submit taxes",
+                    "due": "2026-04-15",
+                    "notes": "Gather W-2 first",
+                }))
+                self.assertTrue(created["ok"])
+
+                # Update status only without resending title, due, or notes
+                updated = json.loads(rt.tool_upsert_task({
+                    "id": "t-partial",
+                    "status": "done",
+                }))
+                self.assertTrue(updated["ok"])
+                task = updated["task"]
+                self.assertEqual(task["title"], "Submit taxes")
+                self.assertEqual(task["status"], "done")
+                self.assertEqual(task["due"], "2026-04-15")
+                self.assertEqual(task["notes"], "Gather W-2 first")
+
+                # Explicit empty string clears optional due field
+                cleared = json.loads(rt.tool_upsert_task({
+                    "id": "t-partial",
+                    "due": "",
+                }))
+                self.assertTrue(cleared["ok"])
+                self.assertNotIn("due", cleared["task"])
+                self.assertEqual(cleared["task"]["notes"], "Gather W-2 first")
+
+                # Creating a brand-new task without title still errors
+                err = json.loads(rt.tool_upsert_task({
+                    "id": "brand-new",
+                    "status": "open",
+                }))
+                self.assertIn("error", err)
+            finally:
+                rt.close()
+
+    def test_cron_fallback_retries_once_on_session_start(self):
+        from proactivity.triggers import DispatchCronBackend, ManifestCronBackend
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            ready = [False]
+            calls = []
+
+            class DelayedBuiltinsCtx:
+                state = SimpleNamespace(data_dir=str(data_dir))
+
+                def post_message(self, text: str) -> bool:
+                    return True
+
+                def dispatch_tool(self, name: str, args: dict):
+                    calls.append((name, args.get("action")))
+                    if not ready[0]:
+                        return json.dumps({"error": "unknown tool: cronjob_manage"})
+                    if args.get("action") == "list":
+                        return json.dumps({"jobs": []})
+                    return json.dumps({"ok": True})
+
+            rt = PluginRuntime(DelayedBuiltinsCtx(), config=Config.load(data_dir))
+            try:
+                rt.start()
+                self.assertIsInstance(rt.cron_backend, ManifestCronBackend)
+                manifest = data_dir / "cron-jobs.json"
+                self.assertTrue(manifest.exists())
+
+                # Built-in tools become available before the first session starts
+                ready[0] = True
+                rt.hook_session_start(session_id="sess-1")
+                self.assertIsInstance(rt.cron_backend, DispatchCronBackend)
+                self.assertFalse(manifest.exists())
+                # Second session start does not re-register
+                count_after_first = len(calls)
+                rt.hook_session_start(session_id="sess-2")
+                self.assertEqual(len(calls), count_after_first)
+            finally:
+                rt.close()
 
 
 if __name__ == "__main__":
