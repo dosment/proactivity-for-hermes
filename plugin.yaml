@@ -10,6 +10,7 @@ provides_tools:
   - proactivity_status
   - proactivity_collect_brief
   - proactivity_submit_candidates
+  - proactivity_finalize_report
   - proactivity_list_pending
   - proactivity_resolve_pending
   - proactivity_update_preferences

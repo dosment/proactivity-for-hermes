@@ -124,18 +124,39 @@ class PluginRuntime:
         if isinstance(candidates, str):
             candidates = json.loads(candidates)
         self.refresh_preferences()
+        delivery_mode = str(params.get("delivery_mode", "router"))
         report = self.engine.submit_candidates(
             window, candidates,
             brief_id=params.get("brief_id"),
-            delivery_mode=str(params.get("delivery_mode", "router")))
+            delivery_mode=delivery_mode)
         payload = report.to_dict()
         if payload["execute_actions"]:
-            payload["instruction"] = (
-                "Run each action in execute_actions with your own "
-                "tools now, then call proactivity_resolve_pending "
-                "with decision \"done\" for each id. Only then is the "
-                "action actually done.")
+            if delivery_mode == "final_response":
+                payload["instruction"] = (
+                    "Run each action in execute_actions with your own "
+                    "tools now, call proactivity_resolve_pending with "
+                    "decision \"done\" (or \"failed\" if it fails) for "
+                    "each id, and then call proactivity_finalize_report "
+                    f"with report_id \"{report.report_id}\" to obtain "
+                    "the final_response text to return verbatim.")
+            else:
+                payload["instruction"] = (
+                    "Run each action in execute_actions with your own "
+                    "tools now, then call proactivity_resolve_pending "
+                    "with decision \"done\" (or \"failed\" if it fails) "
+                    "for each id. Only then is the action actually done.")
         return _json(payload)
+
+    def tool_finalize_report(self, params: dict) -> str:
+        """Rebuild a scheduled look's final_response after permitted
+        actions have run and been resolved (issue #27)."""
+        report_id = str(params.get("report_id", "")).strip()
+        if not report_id:
+            return _json({"error": "report_id is required"})
+        try:
+            return _json(self.engine.finalize_report(report_id))
+        except ValueError as exc:
+            return _json({"error": str(exc)})
 
     def tool_lookback_due(self, params: dict) -> str:
         due = self.state.due_lookbacks(
@@ -202,11 +223,13 @@ class PluginRuntime:
     def tool_resolve_pending(self, params: dict) -> str:
         """Record the user's decision on a parked action.
 
-        Transitions are strict (issue #20): approve and decline only
-        from "pending", done only from "approved". Anything else is an
-        error, so an action can never be executed twice by resolving
-        it twice. On approval the stored evidence is re-verified
-        first; a stale action stays pending and says why.
+        Transitions are strict (issue #20) and atomic in SQL (issue
+        #31): approve and decline only from "pending", done and failed
+        only from "approved". Because the UPDATE guards on the expected
+        prior status, concurrent callers across threads or processes
+        (gateway and CLI) cannot both win an approval and double-execute
+        a consequential action. On approval the stored evidence is
+        re-verified first; a stale action stays pending and says why.
         """
         pending_id = int(params["id"])
         decision = str(params["decision"])
@@ -227,31 +250,43 @@ class PluginRuntime:
                              f"{problem}",
                     "status": status,
                     "evidence_stale": True})
-            self.state.set_pending_status(pending_id, "approved")
+            if not self.state.transition_pending_status(
+                    pending_id, "pending", "approved"):
+                current = self.state.get_pending(pending_id)
+                cur_status = current["status"] if current else "unknown"
+                return _json({
+                    "error": f"cannot approve action #{pending_id}: "
+                             f"it is already {cur_status}",
+                    "status": cur_status})
             return _json({
                 "id": pending_id,
                 "status": "approved",
                 "action": entry["action"],
                 "instruction": "Execute this action now with your own "
                                "tools, then call proactivity_resolve_"
-                               "pending with decision \"done\".",
+                               "pending with decision \"done\" (or "
+                               "\"failed\" if execution fails).",
             })
         if decision == "decline":
-            if status != "pending":
+            if not self.state.transition_pending_status(
+                    pending_id, "pending", "declined"):
+                current = self.state.get_pending(pending_id)
+                cur_status = current["status"] if current else status
                 return _json({
                     "error": f"cannot decline action #{pending_id}: "
-                             f"it is already {status}",
-                    "status": status})
-            self.state.set_pending_status(pending_id, "declined")
+                             f"it is already {cur_status}",
+                    "status": cur_status})
             return _json({"id": pending_id, "status": "declined"})
-        if decision == "done":
-            if status != "approved":
+        if decision in ("done", "failed"):
+            if not self.state.transition_pending_status(
+                    pending_id, "approved", decision):
+                current = self.state.get_pending(pending_id)
+                cur_status = current["status"] if current else status
                 return _json({
-                    "error": f"cannot mark action #{pending_id} done: "
-                             f"it is {status}, not approved",
-                    "status": status})
-            self.state.set_pending_status(pending_id, "done")
-            return _json({"id": pending_id, "status": "done"})
+                    "error": f"cannot mark action #{pending_id} {decision}: "
+                             f"it is {cur_status}, not approved",
+                    "status": cur_status})
+            return _json({"id": pending_id, "status": decision})
         return _json({"error": f"unknown decision: {decision}"})
 
     def tool_update_preferences(self, params: dict) -> str:

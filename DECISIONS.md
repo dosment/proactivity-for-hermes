@@ -218,3 +218,46 @@ fixed on the same branch, each with a regression test.
   matching uses edge-aware lookarounds so entries like `C++` and
   `#crypto` can match at all (issue #10). The tool-error wrapper in
   `__init__.py` guards its own failure logging (issue #1).
+
+## 11. Round 3 review fixes, 2026-12-14 (issues #27 to #31)
+
+A follow-up review of `main` after PR #26 identified five remaining
+edges; all five are addressed here:
+
+- **Truthful scheduled-look completion (#27).** `proactivity_submit_candidates`
+  no longer writes `"Done: ..."` into `final_response` before permitted
+  actions have executed. Instead it persists the report structure and
+  words unresolved permitted actions neutrally (`Approved, not yet run`).
+  After executing `execute_actions` and resolving each via
+  `proactivity_resolve_pending` (`done` or `failed`), the session calls
+  `proactivity_finalize_report(report_id)` to render the truthful
+  `final_response` from actual database statuses.
+- **Unverified label on look-back delivery (#28).** `ActionVerdict` now
+  preserves `VerifiedCandidate.verified`, and `_finish` /
+  `finalize_report` prefix unverified look-back items with
+  `From our conversation (unverified):` so delivered text matches
+  `LOOKBACK_NOTE` and never looks like a source-verified fact.
+- **Expired held candidates resurface cleanly (#29).** Held evidence
+  items are marked seen while held (preventing duplicate re-briefing
+  during retry looks); if a held row expires after `held_max_attempts`,
+  `_apply_held_plan` unmarks its evidence (when not shared with another
+  active hold) and rewinds the source watermark just behind the item's
+  timestamp so the item resurfaces once the source recovers while
+  already-processed sibling items remain deduped.
+- **Look-back cron monitor script (#30).** Verified directly against
+  Hermes `cron/monitor.py` and `cron/job_args.py`: `monitor` accepts a
+  relative script filename inside `<HERMES_HOME>/scripts/`, hashes exact
+  stdout bytes, and skips the LLM session on unchanged output. At
+  trigger registration, the plugin writes `proactivity-lookback-monitor.py`
+  into `<HERMES_HOME>/scripts/` (when a Hermes scripts directory is
+  resolved) and attaches `monitor: "proactivity-lookback-monitor.py"`
+  to `proactivity-lookback-sweep` (kept in `OPTIONAL_FIELDS` for clean
+  fallback on hosts where cron scripts are disabled). The script prints
+  sorted due session IDs read-only from `state.db`, with a coarse
+  hourly retry bucket for overdue sessions so a failed agent run does
+  not stay suppressed forever after Hermes persists the hash. The
+  prompt keeps `proactivity_lookback_due` as a backstop.
+- **Atomic pending status transitions (#31).** `StateStore.transition_pending_status`
+  performs a conditional SQLite `UPDATE ... WHERE id = ? AND status = ?`
+  and checks `rowcount == 1`, closing both multi-thread and
+  cross-process (gateway + CLI) approval races.

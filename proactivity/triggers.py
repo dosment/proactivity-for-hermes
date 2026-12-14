@@ -30,12 +30,15 @@ to a "Decision needed" message lands in a session that has the
 context. (An earlier build passed `continuable`, which Hermes flags
 as an unknown argument and ignores; issue #8.)
 
-The look-back sweep has no cron `monitor` pre-check: Hermes requires
-monitor to be a string (a script path or an http(s) URL), and the
-dict form an earlier build passed crashed cronjob_manage outright
-(issue #3). Instead the sweep prompt checks the
-proactivity_lookback_due tool first and goes silent when nothing is
-due, so an empty tick is a cheap, harmless no-op.
+The look-back sweep attaches a lightweight Python `monitor` script
+placed in `<HERMES_HOME>/scripts/` (where Hermes's cron script validator
+requires relative script paths to live; issue #30). Each tick Hermes
+runs the script with no LLM and hashes its stdout: empty output on idle
+ticks matches the previous hash and skips the agent run entirely, while
+newly due sessions change the output and wake the agent. The sweep
+prompt keeps `proactivity_lookback_due` as a backstop (and as the sole
+check whenever no scripts directory is available or the host disables
+cron scripts).
 
 The look prompts are deliberately thin. All deterministic work happens
 inside the plugin tools; the cron session contributes only judgment.
@@ -44,12 +47,69 @@ inside the plugin tools; the cron session contributes only judgment.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
 from .config import Config, cron_expression
 
 SKILL_NAME = "proactivity:proactivity"
+LOOKBACK_MONITOR_SCRIPT = "proactivity-lookback-monitor.py"
+
+_MONITOR_SCRIPT_TEMPLATE = '''"""Hermes cron monitor for proactivity-for-hermes look-back sweep.
+
+Prints sorted session IDs due for look-back (empty stdout when none).
+Hermes hashes exact stdout bytes and skips the LLM session whenever the
+output matches the previous tick (issue #30). If an agent run fails
+after Hermes has already persisted the hash, a coarse hourly retry
+bucket advances the output so overdue sessions still get another try.
+"""
+
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+DB_PATH = Path({db_path!r})
+IDLE_DELAY_SECONDS = {idle_delay_seconds!r}
+RETRY_BUCKET_SECONDS = 3600.0
+
+
+def main() -> int:
+    if not DB_PATH.is_file():
+        return 0
+    now = time.time()
+    cutoff = now - IDLE_DELAY_SECONDS
+    try:
+        conn = sqlite3.connect(
+            f"file:{{DB_PATH}}?mode=ro", uri=True, timeout=5.0)
+        try:
+            rows = conn.execute(
+                "SELECT session_id, ended_ts FROM lookbacks "
+                "WHERE status = 'waiting' AND ended_ts <= ? "
+                "ORDER BY session_id",
+                (cutoff,),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return 0
+    lines = []
+    for session_id, ended_ts in rows:
+        overdue = now - (float(ended_ts) + IDLE_DELAY_SECONDS)
+        if overdue >= RETRY_BUCKET_SECONDS:
+            bucket = int(overdue // RETRY_BUCKET_SECONDS)
+            lines.append(f"{{session_id}} retry:{{bucket}}")
+        else:
+            lines.append(str(session_id))
+    if lines:
+        sys.stdout.write("\\n".join(lines) + "\\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
 
 LOOK_PROMPT = (
     "Run the proactivity {window} look now, following the "
@@ -57,15 +117,18 @@ LOOK_PROMPT = (
     "with window \"{window}\", judge the briefed items against the "
     "preferences in the brief, and call proactivity_submit_candidates "
     "with the brief_id from the brief, your candidates as JSON, and "
-    "delivery_mode \"final_response\". If the report lists "
-    "execute_actions, run each one with your tools and then call "
-    "proactivity_resolve_pending with decision \"done\" for its id. "
-    "If the report lists changed candidates, resubmit each once with "
-    "its fresh_items as the evidence, passing the report's "
-    "follow_up_brief_id as brief_id. Then make your final response "
-    "exactly the report's final_response field, verbatim, with "
-    "nothing added: it is either the gated message for the user or "
-    "[SILENT], which Hermes treats as send nothing."
+    "delivery_mode \"final_response\". If the report lists changed "
+    "candidates, resubmit each once with its fresh_items as the "
+    "evidence, passing the report's follow_up_brief_id as brief_id. "
+    "If the report lists execute_actions, run each one with your tools, "
+    "call proactivity_resolve_pending with decision \"done\" (or "
+    "\"failed\" if it fails) for its id, and then call "
+    "proactivity_finalize_report with the report's report_id and use "
+    "its final_response. Otherwise use the submit report's "
+    "final_response. Make your final response exactly that "
+    "final_response field, verbatim, with nothing added: it is either "
+    "the gated message for the user or [SILENT], which Hermes treats "
+    "as send nothing."
 )
 
 LOOKBACK_PROMPT = (
@@ -79,14 +142,64 @@ LOOKBACK_PROMPT = (
     "proactivity_submit_candidates with window \"lookback\", the "
     "brief_id, your candidates as JSON (cite each candidate's "
     "session_id), and delivery_mode \"final_response\". If the report "
-    "lists execute_actions, run each one and mark it done via "
-    "proactivity_resolve_pending. Then make your final response "
-    "exactly the report's final_response field, verbatim, with "
-    "nothing added."
+    "lists execute_actions, run each one, mark each \"done\" (or "
+    "\"failed\") via proactivity_resolve_pending, and then call "
+    "proactivity_finalize_report with the report's report_id and use "
+    "its final_response. Otherwise use the submit report's "
+    "final_response. Make your final response exactly that "
+    "final_response field, verbatim, with nothing added."
 )
 
 
-def desired_jobs(config: Config) -> list[dict]:
+def resolve_scripts_dir(ctx=None, config: Optional[Config] = None) -> Optional[Path]:
+    """Locate the profile's `<HERMES_HOME>/scripts` directory where
+    Hermes requires cron monitor scripts to live (issue #30).
+
+    Resolves from ctx.state.data_dir (profile-scoped under
+    <HERMES_HOME>/plugin-data/<ns>), HERMES_HOME, or a config.data_dir
+    living under plugin-data. Returns None for standalone arbitrary data
+    dirs (such as unit tests using a temp directory) so they never touch
+    the user's ~/.hermes/scripts/.
+    """
+    if ctx is not None:
+        state = getattr(ctx, "state", None)
+        data_dir = getattr(state, "data_dir", None)
+        if data_dir:
+            p = Path(data_dir).expanduser()
+            if p.parent.name == "plugin-data":
+                return p.parent.parent / "scripts"
+    hermes_home = os.environ.get("HERMES_HOME")
+    if hermes_home:
+        return Path(hermes_home).expanduser() / "scripts"
+    if config is not None and config.data_dir.parent.name == "plugin-data":
+        return config.data_dir.parent.parent / "scripts"
+    return None
+
+
+def ensure_lookback_monitor_script(
+    config: Config, scripts_dir: Optional[Path],
+) -> Optional[str]:
+    """Write the look-back monitor script into `<HERMES_HOME>/scripts/`
+    and return its relative filename for `cronjob_manage(monitor=...)`.
+
+    Returns None if no scripts directory is available.
+    """
+    if scripts_dir is None:
+        return None
+    scripts_dir = Path(scripts_dir)
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    target = scripts_dir / LOOKBACK_MONITOR_SCRIPT
+    content = _MONITOR_SCRIPT_TEMPLATE.format(
+        db_path=str(config.state_db_path.resolve()),
+        idle_delay_seconds=float(config.idle_delay_minutes * 60),
+    )
+    if not target.exists() or target.read_text(encoding="utf-8") != content:
+        target.write_text(content, encoding="utf-8")
+    return LOOKBACK_MONITOR_SCRIPT
+
+
+def desired_jobs(config: Config,
+                 monitor_script: Optional[str] = None) -> list[dict]:
     """The cron jobs this plugin wants to exist, as plain dicts."""
     # Hermes delivers a cron job's final response to its deliver
     # target, and targets combine with commas (issue #8): the channel
@@ -110,13 +223,12 @@ def desired_jobs(config: Config) -> list[dict]:
             "attach_to_session": True,
             "wrap_response": "off",
         })
-    jobs.append({
+    lookback_job = {
         "name": "proactivity-lookback-sweep",
-        # Every 15 minutes; the due-check prompt keeps empty ticks
-        # from burning a real look. There is deliberately no cron
-        # `monitor` field: Hermes requires a string there (script
-        # path or URL), and a structured pre-check is not expressible
-        # in that form (issue #3, see DECISIONS.md).
+        # Every 15 minutes; when a monitor script is installed in
+        # <HERMES_HOME>/scripts/, unchanged ticks skip the agent run
+        # at zero LLM cost (issue #30), and the prompt's due check
+        # remains as a backstop.
         "schedule": "*/15 * * * *",
         "prompt": LOOKBACK_PROMPT,
         "window": "lookback",
@@ -124,7 +236,10 @@ def desired_jobs(config: Config) -> list[dict]:
         "skills": [SKILL_NAME],
         "attach_to_session": True,
         "wrap_response": "off",
-    })
+    }
+    if monitor_script:
+        lookback_job["monitor"] = monitor_script
+    jobs.append(lookback_job)
     return jobs
 
 
@@ -166,7 +281,8 @@ class DispatchCronBackend(CronBackend):
     TOOL_NAMES = ("cronjob_manage", "cronjob")
     # Fields a Hermes version might not accept on create/update; a
     # rejection mentioning arguments drops them and retries once.
-    OPTIONAL_FIELDS = ("skills", "attach_to_session", "wrap_response")
+    OPTIONAL_FIELDS = ("skills", "attach_to_session", "wrap_response",
+                       "monitor")
 
     def __init__(self, ctx):
         self.ctx = ctx
@@ -190,7 +306,7 @@ class DispatchCronBackend(CronBackend):
             if isinstance(parsed, dict):
                 data = parsed
         if isinstance(data, dict) and (
-                data.get("success") is False or "error" in data):
+                data.get("success") is False or bool(data.get("error"))):
             raise RuntimeError(
                 f"cron tool reported an error: {data.get('error')}")
 
@@ -251,7 +367,14 @@ class DispatchCronBackend(CronBackend):
         if str(existing.get("prompt", "")) != job["prompt"]:
             return True
         current = existing.get("deliver") or None
-        return current != (job.get("deliver") or None)
+        if current != (job.get("deliver") or None):
+            return True
+        current_monitor = (
+            existing.get("monitor_script")
+            or existing.get("monitor")
+            or None
+        )
+        return current_monitor != (job.get("monitor") or None)
 
     def register(self, jobs: list[dict]) -> list[str]:
         # If the list cannot be read, creating blind would duplicate
@@ -333,7 +456,15 @@ class ManifestCronBackend(CronBackend):
 
 def register_triggers(ctx, config: Config, state) -> tuple[CronBackend, list]:
     """Try the dispatch backend; fall back to the manifest backend."""
-    jobs = desired_jobs(config)
+    monitor_script = None
+    scripts_dir = resolve_scripts_dir(ctx, config)
+    if scripts_dir is not None:
+        try:
+            monitor_script = ensure_lookback_monitor_script(
+                config, scripts_dir)
+        except Exception as exc:
+            state.log("warning", "monitor_script_failed", str(exc))
+    jobs = desired_jobs(config, monitor_script=monitor_script)
     backend: CronBackend = DispatchCronBackend(ctx)
     try:
         lines = backend.register(jobs)
