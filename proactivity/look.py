@@ -542,7 +542,7 @@ class LookEngine:
             u for u in upcoming_list
             if u["source"] + ":" + u["source_id"] not in
             {c["source"] + ":" + c["source_id"] for c in changed_list}
-        ], delivered=recent, now=now)
+        ], delivered=recent)
         brief = {
             "window": window,
             "items": changed_list,
@@ -889,11 +889,12 @@ class LookEngine:
             passed_now = [vc for vc in passed_now if id(vc) in kept_ids]
             held_passed = [vc for vc in held_passed if id(vc) in kept_ids]
             report.merged = merges
-            for m in merges:
-                self.state.log(
-                    "info", "candidates_merged",
-                    f"window={window}: kept {m['kept']!r}, merged "
-                    f"{m['dropped']!r} ({', '.join(m['sources'])})")
+            if not dry:  # a dry run changes no state (issue #11)
+                for m in merges:
+                    self.state.log(
+                        "info", "candidates_merged",
+                        f"window={window}: kept {m['kept']!r}, merged "
+                        f"{m['dropped']!r} ({', '.join(m['sources'])})")
 
         # Issue #36: enforce volume dial in code (low level drops pure
         # info without action/deadline, ranks decisions and deadlines
