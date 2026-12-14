@@ -55,6 +55,7 @@ from .config import Config, cron_expression
 
 SKILL_NAME = "proactivity:proactivity"
 LOOKBACK_MONITOR_SCRIPT = "proactivity-lookback-monitor.py"
+URGENT_MONITOR_SCRIPT = "proactivity-urgent-monitor.py"
 
 _MONITOR_SCRIPT_TEMPLATE = '''"""Hermes cron monitor for proactivity-for-hermes look-back sweep.
 
@@ -110,6 +111,112 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
+
+_URGENT_MONITOR_TEMPLATE = '''"""Hermes cron monitor for proactivity-for-hermes urgent sweep (issue #35).
+
+Polls cheap local/remote fingerprints without waking an LLM. Prints a
+deterministic sorted list of unseen new items (empty stdout when none),
+so unchanged ticks cost zero tokens.
+"""
+
+import hashlib
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+DB_PATH = Path({db_path!r})
+TASKS_PATH = Path({tasks_path!r})
+
+
+def _load_known(conn):
+    wm = {{}}
+    seen = {{}}
+    urgent_seen = {{}}
+    handled = set()
+    try:
+        for adapter, ts in conn.execute("SELECT adapter, since_ts FROM watermarks"):
+            wm[adapter] = float(ts)
+        for k, h in conn.execute("SELECT dedupe_key, content_hash FROM seen_items"):
+            seen[k] = h
+        for k, h in conn.execute("SELECT dedupe_key, content_hash FROM urgent_seen"):
+            urgent_seen[k] = h
+        for (k,) in conn.execute("SELECT dedupe_key FROM handled_items"):
+            handled.add(k)
+    except sqlite3.OperationalError:
+        pass
+    return wm, seen, urgent_seen, handled
+
+
+def main() -> int:
+    if not DB_PATH.is_file():
+        return 0
+    try:
+        conn = sqlite3.connect(
+            f"file:{{DB_PATH}}?mode=ro", uri=True, timeout=5.0)
+        try:
+            wm, seen, urgent_seen, handled = _load_known(conn)
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return 0
+
+    lines = []
+    if TASKS_PATH.is_file():
+        try:
+            data = json.loads(TASKS_PATH.read_text(encoding="utf-8"))
+            mtime = TASKS_PATH.stat().st_mtime
+            since = wm.get("tasks")
+            if since is not None and isinstance(data, dict):
+                for task in data.get("tasks", []):
+                    if not isinstance(task, dict) or "id" not in task:
+                        continue
+                    ts = float(task.get("updated_at") or mtime)
+                    if ts <= since:
+                        continue
+                    payload = {{
+                        "title": task.get("title", ""),
+                        "status": task.get("status", "open"),
+                        "due": task.get("due"),
+                        "notes": task.get("notes", ""),
+                    }}
+                    ch = hashlib.sha256(
+                        json.dumps(payload, sort_keys=True, default=str).encode()
+                    ).hexdigest()
+                    key = f"tasks:{{task['id']}}"
+                    if key in handled:
+                        continue
+                    if seen.get(key) == ch or urgent_seen.get(key) == ch:
+                        continue
+                    lines.append(f"{{key}}:{{ch[:12]}}")
+        except Exception:
+            pass
+
+    lines.sort()
+    if lines:
+        sys.stdout.write("\\n".join(lines) + "\\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+URGENT_PROMPT = (
+    "Run the proactivity urgent look now, following the "
+    "proactivity:proactivity skill: call proactivity_collect_brief "
+    "with window \"urgent\". Judge the briefed items against a strict "
+    "urgency bar: surface ONLY items that require action or a decision "
+    "before the next scheduled look. Leave non-urgent items out (they "
+    "stay unseen for the next scheduled look). Call "
+    "proactivity_submit_candidates with window \"urgent\", the brief_id, "
+    "your urgent candidates as JSON (empty list if nothing is urgent), "
+    "and delivery_mode \"final_response\". If the report lists "
+    "execute_actions, run each one, call proactivity_resolve_pending "
+    "with \"done\" (or \"failed\") for its id, and call "
+    "proactivity_finalize_report with report_id. Make your final "
+    "response exactly that final_response field, verbatim."
+)
 
 LOOK_PROMPT = (
     "Run the proactivity {window} look now, following the "
@@ -198,8 +305,28 @@ def ensure_lookback_monitor_script(
     return LOOKBACK_MONITOR_SCRIPT
 
 
+def ensure_urgent_monitor_script(
+    config: Config, scripts_dir: Optional[Path],
+) -> Optional[str]:
+    """Write the urgent-lane monitor script into `<HERMES_HOME>/scripts/`
+    when `config.urgent["enabled"]` is True (issue #35)."""
+    if scripts_dir is None or not config.urgent.get("enabled"):
+        return None
+    scripts_dir = Path(scripts_dir)
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    target = scripts_dir / URGENT_MONITOR_SCRIPT
+    content = _URGENT_MONITOR_TEMPLATE.format(
+        db_path=str(config.state_db_path.resolve()),
+        tasks_path=str(config.tasks_path.resolve()),
+    )
+    if not target.exists() or target.read_text(encoding="utf-8") != content:
+        target.write_text(content, encoding="utf-8")
+    return URGENT_MONITOR_SCRIPT
+
+
 def desired_jobs(config: Config,
-                 monitor_script: Optional[str] = None) -> list[dict]:
+                 monitor_script: Optional[str] = None,
+                 urgent_monitor_script: Optional[str] = None) -> list[dict]:
     """The cron jobs this plugin wants to exist, as plain dicts."""
     # Hermes delivers a cron job's final response to its deliver
     # target, and targets combine with commas (issue #8): the channel
@@ -240,6 +367,21 @@ def desired_jobs(config: Config,
     if monitor_script:
         lookback_job["monitor"] = monitor_script
     jobs.append(lookback_job)
+    if config.urgent.get("enabled"):
+        interval = max(1, min(59, int(config.urgent.get("interval_minutes", 15))))
+        urgent_job = {
+            "name": "proactivity-urgent-sweep",
+            "schedule": f"*/{interval} * * * *",
+            "prompt": URGENT_PROMPT,
+            "window": "urgent",
+            "deliver": deliver,
+            "skills": [SKILL_NAME],
+            "attach_to_session": True,
+            "wrap_response": "off",
+        }
+        if urgent_monitor_script:
+            urgent_job["monitor"] = urgent_monitor_script
+        jobs.append(urgent_job)
     return jobs
 
 
@@ -480,6 +622,7 @@ class ManifestCronBackend(CronBackend):
 def register_triggers(ctx, config: Config, state) -> tuple[CronBackend, list]:
     """Try the dispatch backend; fall back to the manifest backend."""
     monitor_script = None
+    urgent_monitor_script = None
     scripts_dir = resolve_scripts_dir(ctx, config)
     if scripts_dir is not None:
         try:
@@ -487,7 +630,16 @@ def register_triggers(ctx, config: Config, state) -> tuple[CronBackend, list]:
                 config, scripts_dir)
         except Exception as exc:
             state.log("warning", "monitor_script_failed", str(exc))
-    jobs = desired_jobs(config, monitor_script=monitor_script)
+        try:
+            urgent_monitor_script = ensure_urgent_monitor_script(
+                config, scripts_dir)
+        except Exception as exc:
+            state.log("warning", "urgent_monitor_script_failed", str(exc))
+    jobs = desired_jobs(
+        config,
+        monitor_script=monitor_script,
+        urgent_monitor_script=urgent_monitor_script,
+    )
     backend: CronBackend = DispatchCronBackend(ctx)
     try:
         lines = backend.register(jobs)

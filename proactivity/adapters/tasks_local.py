@@ -20,10 +20,33 @@ import json
 import os
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from .base import Item, SourceAdapter, SourceUnavailable
+
+_DONE_STATUSES = frozenset({"done", "completed", "cancelled", "canceled", "closed"})
+
+
+def parse_due_timestamp(due) -> Optional[float]:
+    """Parse a task `due` string (ISO date YYYY-MM-DD or ISO datetime)
+    into UTC epoch seconds, or None if missing/unparseable."""
+    if not due:
+        return None
+    raw = str(due).strip()
+    if not raw:
+        return None
+    try:
+        if "T" in raw or " " in raw:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        dt = datetime.fromisoformat(raw).replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
 
 
 class TasksAdapter(SourceAdapter):
@@ -117,3 +140,17 @@ class TasksAdapter(SourceAdapter):
             if str(task.get("id")) == source_id:
                 return self._to_item(task, mtime)
         return None
+
+    def upcoming(self, window_start: float, window_end: float) -> list[Item]:
+        """Open tasks whose `due` date/time falls in [window_start, window_end]
+        (issue #34)."""
+        tasks, mtime = self._read()
+        out: list[Item] = []
+        for task in tasks:
+            status = str(task.get("status", "open")).strip().lower()
+            if status in _DONE_STATUSES:
+                continue
+            due_ts = parse_due_timestamp(task.get("due"))
+            if due_ts is not None and window_start <= due_ts <= window_end:
+                out.append(self._to_item(task, mtime))
+        return out

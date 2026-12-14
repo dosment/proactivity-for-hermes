@@ -14,8 +14,9 @@ prepared, and leave the rest alone.
 ## The flow
 
 1. Call `proactivity_collect_brief` with the window you were given
-   (`morning`, `afternoon`, `evening`, or `lookback`). Keep the
-   `brief_id` it returns.
+   (`morning`, `afternoon`, `evening`, `lookback`, or `urgent`). Keep
+   the `brief_id` it returns. If the brief reports `paused: true` or
+   `quiet_hours: true`, respond `[SILENT]` and stop.
 2. Judge the briefed items against the preferences in the brief.
 3. Call `proactivity_submit_candidates` with the same window, the
    `brief_id`, and your candidates. The plugin verifies every candidate
@@ -63,10 +64,24 @@ The submit report is not just a receipt:
 - Surface what the user would want to know now: deadlines moving,
   commitments coming due, replies that unblock them, changes to things
   they are tracking, and prepared work that saves them a step.
+- **Upcoming look-ahead (`brief["upcoming"]`):** Flag upcoming calendar
+  events or due tasks only when there is something to do, decide, or
+  prepare — never restate the calendar.
+- **Goals (`brief["preferences"]["goals"]`):** Surface items that help
+  or threaten an active goal. Allow at most **one** goal-driven
+  suggestion per look (`prepared` or `decision`).
+- **Urgent lane (`window == "urgent"`):** Apply a strict bar — deliver
+  only items that need action or a decision before the next scheduled
+  look. Leave non-urgent items out so the next scheduled look briefs
+  them normally.
+- **Recent feedback (`brief["recent_feedback"]`):** Respect recent
+  `not_useful` and `handled` reactions; avoid raising similar low-value
+  items again.
 - Respect `never_about` absolutely. The plugin also enforces it in
   code, but do not propose those candidates in the first place.
-- Respect the `windows` notes in the brief: they record when the user
-  wants messages to arrive.
+- Respect `level` (`low`, `normal`, `high`), `quiet_hours`, and
+  `windows` notes in the brief (`low` caps candidates and drops pure
+  info without an action or deadline in code).
 - Prefer one strong candidate over three weak ones. No filler, no
   restating what the user already knows, no summaries of unchanged
   state.
@@ -82,10 +97,16 @@ are not source items: read each conversation with `session_search`
 carry-forwards: open loops, promises either side made, decisions left
 hanging, and things worth watching. Most conversations produce none.
 
+If the user expressed a new goal ("I want to run a 10K in May"),
+propose it ONLY as a `decision` candidate ("Track this as a goal?")
+with `action: {"category": "add_goal", "description": "Track goal: ..."}`
+so it parks for approval and never lands silently.
+
 Look-back candidates cite the conversation in the `session_id` field
-and carry no `evidence`. They are delivered as conversation notes.
-They are not source-verified, so phrase them as what the conversation
-said, never as freshly checked facts.
+and carry no `evidence`. They are delivered labelled
+`From our conversation (unverified):`. They are not source-verified, so
+phrase them as what the conversation said, never as freshly checked
+facts.
 
 ## Candidate schema
 
@@ -114,7 +135,7 @@ Each candidate is a JSON object:
     `update_task`, `draft_reply`, `reminder`, `note`.
   - Consequential (always park for the user's decision, permit list or
     not): `contact_person`, `send_message`, `spend_money`, `purchase`,
-    `delete`, `sign_up`, `irreversible`.
+    `delete`, `sign_up`, `irreversible`, `add_goal`.
   A category outside the vocabulary parks. If the real action is
   consequential, name the consequential category; labelling a send as
   something benign does not make it run, and the plugin parks actions
@@ -132,11 +153,18 @@ On a successful approve the tool returns the action payload: execute
 it with your own tools, then call again with decision `done` (or
 `failed` if execution fails).
 
-## Steering
+## Steering & feedback
 
 When the user says things like "stop telling me about X", "pause until
-Monday", or "you can do Y without asking", call
-`proactivity_update_preferences` in the same turn (actions: `add_never`,
-`add_tell`, `add_permit`, `remove_permit`, `add_window`,
-`remove_window`, `pause_until`, `resume`). `pause_until` takes an ISO
+Monday", "be quieter", "don't message me after 9pm", "track my goal to
+run a 10K by May 2027", or "you can do Y without asking", call
+`proactivity_update_preferences` in the same turn (actions: `add_tell`,
+`add_never`, `add_goal`, `remove_goal`, `add_permit`, `remove_permit`,
+`add_window`, `remove_window`, `set_level`, `more`, `less`,
+`set_quiet_hours`, `pause_until`, `resume`). `pause_until` takes an ISO
 date (YYYY-MM-DD); convert "Monday" to the actual date yourself.
+
+When the user reacts to a delivered item ("already handled that", "not
+useful", "never tell me about HOA again"), call `proactivity_feedback`
+with the `delivered_id` and `handled`, `not_useful`, or `never`. When
+they ask "what did you do this week?", call `proactivity_activity_log`.
