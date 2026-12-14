@@ -3,6 +3,9 @@
 Sections:
   ## Tell me about        topics the user wants surfaced
   ## Never tell me about  topics that must never be delivered
+  ## People               free-text notes on who matters ("Jordan: my
+                          boss, his asks jump the queue"); context for
+                          ranking and phrasing, never evidence (#58)
   ## Less about           topics to deprioritise, not block (issue #54):
                           raised only with a deadline, a decision, or
                           an action. Auto-tune adds entries here from
@@ -37,6 +40,7 @@ SECTION_TELL = "Tell me about"
 SECTION_NEVER = "Never tell me about"
 SECTION_LESS = "Less about"
 SECTION_GOALS = "Goals"
+SECTION_PEOPLE = "People"
 SECTION_ARCHIVED_GOALS = "Archived goals"
 SECTION_WINDOWS = "Delivery windows"
 SECTION_SETTINGS = "Settings"
@@ -56,6 +60,7 @@ _KNOWN = {
     SECTION_NEVER.lower(): SECTION_NEVER,
     SECTION_LESS.lower(): SECTION_LESS,
     SECTION_GOALS.lower(): SECTION_GOALS,
+    SECTION_PEOPLE.lower(): SECTION_PEOPLE,
     SECTION_ARCHIVED_GOALS.lower(): SECTION_ARCHIVED_GOALS,
     SECTION_WINDOWS.lower(): SECTION_WINDOWS,
     SECTION_SETTINGS.lower(): SECTION_SETTINGS,
@@ -72,6 +77,8 @@ DEFAULT_TEXT = """# Proactivity preferences
 ## Less about
 
 ## Goals
+
+## People
 
 ## Delivery windows
 
@@ -130,6 +137,7 @@ class Preferences:
     never_about: list = field(default_factory=list)
     less_about: list = field(default_factory=list)
     goals: list = field(default_factory=list)
+    people: list = field(default_factory=list)
     archived_goals: list = field(default_factory=list)
     windows: list = field(default_factory=list)
     permits: set = field(default_factory=set)
@@ -153,6 +161,34 @@ class Preferences:
     def deprioritized_by(self, text: str) -> Optional[str]:
         """Return the matching Less about entry, or None (issue #54)."""
         return _match_entry(self.less_about, text)
+
+    _LOW_PEOPLE = re.compile(
+        r"low(?:er)? priority|deprioriti|ignore|not important|no rush",
+        re.IGNORECASE)
+
+    def priority_people(self) -> list[str]:
+        """Names from People notes that should rank first (issue #58):
+        the text before ':' on each line, unless the note itself says
+        the person is low priority."""
+        out = []
+        for entry in self.people:
+            name, sep, note = entry.partition(":")
+            name = name.strip()
+            if not sep or not name or self._LOW_PEOPLE.search(note):
+                continue
+            out.append(name)
+        return out
+
+    def person_in(self, text: str) -> Optional[str]:
+        """The first priority person named in `text`, or None."""
+        names = self.priority_people()
+        hit = _match_entry(names, text)
+        if hit is not None:
+            return hit
+        # First names alone also match ("Jordan Smith" note, "Jordan" text).
+        firsts = {n.split()[0]: n for n in names if " " in n}
+        first = _match_entry(list(firsts), text)
+        return firsts.get(first) if first else None
 
     def is_blocked(self, text: str) -> bool:
         """True when `text` matches a Never tell me about entry."""
@@ -226,6 +262,7 @@ class Preferences:
             + section(SECTION_NEVER, bullets(self.never_about))
             + section(SECTION_LESS, bullets(self.less_about))
             + section(SECTION_GOALS, bullets(self.goals))
+            + section(SECTION_PEOPLE, bullets(self.people))
             + (section(SECTION_ARCHIVED_GOALS, bullets(self.archived_goals))
                if self.archived_goals else "")
             + section(SECTION_WINDOWS, bullets(self.windows))
@@ -299,6 +336,8 @@ def parse_preferences(text: str) -> Preferences:
                 prefs.less_about.append(entry)
             elif section == SECTION_GOALS:
                 prefs.goals.append(entry)
+            elif section == SECTION_PEOPLE:
+                prefs.people.append(entry)
             elif section == SECTION_ARCHIVED_GOALS:
                 prefs.archived_goals.append(entry)
             elif section == SECTION_WINDOWS:
@@ -424,6 +463,20 @@ class PreferencesFile:
             need_value()
             if value not in prefs.goals:
                 prefs.goals.append(value)
+        elif action == "add_person":
+            need_value()
+            name = value.partition(":")[0].strip().lower()
+            # One line per person: a new note replaces the old one.
+            prefs.people = [
+                p for p in prefs.people
+                if p.partition(":")[0].strip().lower() != name]
+            prefs.people.append(value)
+        elif action == "remove_person":
+            need_value()
+            name = value.partition(":")[0].strip().lower()
+            prefs.people = [
+                p for p in prefs.people
+                if p.partition(":")[0].strip().lower() != name]
         elif action == "remove_goal":
             need_value()
             low = value.lower()

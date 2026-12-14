@@ -121,6 +121,8 @@ class HubSpotAdapter(SourceAdapter):
         self.tz = settings.get("timezone")
         # Test seam: callable(method, path, body_dict_or_none) -> parsed JSON dict.
         self._request = settings.get("_request")
+        self._owner_cache: dict[str, str] = {}
+        self._owners_failed = False
 
     def coverage(self, live: bool = False) -> Optional[dict]:
         owner = (f"owned by owner {self.owner_id}" if self.owner_id
@@ -219,6 +221,11 @@ class HubSpotAdapter(SourceAdapter):
                 "priority": str(props.get("hs_ticket_priority") or ""),
             }
 
+        owner_id = str(props.get("hubspot_owner_id") or "").strip()
+        if owner_id:
+            # Issue #58: who owns the record, for People matching.
+            payload["owner_id"] = owner_id
+            payload["owner_name"] = self._owner_name(owner_id)
         return Item(
             source=self.name,
             source_id=f"{obj_type}:{rid}",
@@ -226,6 +233,26 @@ class HubSpotAdapter(SourceAdapter):
             kind=_OBJECT_KINDS.get(obj_type, "crm"),
             payload=payload,
         )
+
+    def _owner_name(self, owner_id: str) -> str:
+        """Cached owner display name (GET /crm/v3/owners/{id}). Falls
+        back to the id when the token lacks crm.objects.owners.read or
+        the call fails; one failure stops lookups for this process."""
+        if owner_id in self._owner_cache:
+            return self._owner_cache[owner_id]
+        name = owner_id
+        if not self._owners_failed:
+            try:
+                data = self._api("GET", f"/crm/v3/owners/{owner_id}")
+                if isinstance(data, dict):
+                    full = " ".join(p for p in (
+                        str(data.get("firstName") or "").strip(),
+                        str(data.get("lastName") or "").strip()) if p)
+                    name = full or str(data.get("email") or owner_id)
+            except SourceUnavailable:
+                self._owners_failed = True
+        self._owner_cache[owner_id] = name
+        return name
 
     def _owner_filter(self) -> list[dict]:
         if not self.owner_id:
