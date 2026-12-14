@@ -350,6 +350,11 @@ class DispatchCronBackend(CronBackend):
         }
         if job.get("deliver"):
             args["deliver"] = job["deliver"]
+        elif action == "update" and existing \
+                and existing.get("deliver") not in (None, "", "local", "origin"):
+            # Switching back from an explicit channel/both route to the
+            # default chat route must clear the stored channel target.
+            args["deliver"] = "origin"
         for key in DispatchCronBackend.OPTIONAL_FIELDS:
             if key in job:
                 args[key] = job[key]
@@ -364,10 +369,28 @@ class DispatchCronBackend(CronBackend):
     def _differs(existing: dict, job: dict) -> bool:
         if str(existing.get("schedule", "")) != job["schedule"]:
             return True
-        if str(existing.get("prompt", "")) != job["prompt"]:
-            return True
+        if "prompt" in existing:
+            if str(existing.get("prompt", "")) != job["prompt"]:
+                return True
+        elif "prompt_preview" in existing:
+            # Hermes cronjob_manage(action="list") returns a 100-char
+            # prompt_preview rather than the full prompt; comparing
+            # against it avoids spurious updates on every restart.
+            preview = str(existing.get("prompt_preview") or "")
+            expected = (
+                job["prompt"][:100] + "..."
+                if len(job["prompt"]) > 100 else job["prompt"]
+            )
+            if preview != expected:
+                return True
         current = existing.get("deliver") or None
-        if current != (job.get("deliver") or None):
+        wanted = job.get("deliver") or None
+        if wanted is None:
+            # When created with no explicit deliver target, Hermes
+            # defaults to "local" (CLI) or "origin" (gateway).
+            if current not in (None, "local", "origin"):
+                return True
+        elif current != wanted:
             return True
         current_monitor = (
             existing.get("monitor_script")
