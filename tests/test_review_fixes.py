@@ -108,6 +108,11 @@ class HermesImportTests(unittest.TestCase):
                     ctx = FakeCtx()
                     module.register(ctx)
                     self.assertIn("proactivity_status", ctx.tools)
+                    # Close what register opened (issue #1): leaving
+                    # the runtime's SQLite connection open leaks a
+                    # ResourceWarning at GC time.
+                    for callback in ctx.unload_callbacks:
+                        callback()
                 finally:
                     del os.environ["PROACTIVITY_DATA_DIR"]
         finally:
@@ -487,7 +492,8 @@ class PendingTransitionTests(unittest.TestCase):
             evidence=[{"source": "tasks", "source_id": "a1"}])
 
     def tearDown(self):
-        self.state.close()
+        # Close through the runtime that owns the store (issue #1).
+        self.runtime.close()
         self.tmp.cleanup()
 
     def _resolve(self, decision, pid=None):
@@ -758,10 +764,13 @@ class CronReconciliationTests(unittest.TestCase):
         jobs = desired_jobs(Config(data_dir=Path("/tmp/unused")))
         for job in jobs:
             self.assertEqual(job["skills"], ["proactivity:proactivity"])
-            self.assertTrue(job["continuable"])
-        sweep = jobs[-1]
-        self.assertEqual(sweep["monitor"]["tool"],
-                         "proactivity_lookback_due")
+            # Issue #8: attach_to_session is the real Hermes
+            # argument; continuable was unknown and ignored.
+            self.assertTrue(job["attach_to_session"])
+            self.assertNotIn("continuable", job)
+            # Issue #3: no monitor field. Hermes requires a string
+            # there and the dict form crashed cronjob_manage.
+            self.assertNotIn("monitor", job)
         both = desired_jobs(Config(
             data_dir=Path("/tmp/unused"), delivery_route="both",
             delivery_channel="telegram"))
@@ -1053,6 +1062,486 @@ class WatermarkClampTests(unittest.TestCase):
             self.assertLessEqual(watermark, time.time() + 5)
         finally:
             fx.cleanup()
+
+
+# ================================================================
+# Round 2: leftovers from the re-review of fix/review-issues.
+# ================================================================
+
+# ---------------------------------------------------------------- #1
+
+class WrapGuardTests(unittest.TestCase):
+    def test_tool_error_survives_a_broken_state_log(self):
+        # Issue #1: wrap() logs the failure through the state store;
+        # when the store itself is the failure, the log call must not
+        # become a second exception escaping into the host.
+        root = str(REPO_ROOT)
+        name = "root_plugin_round2"
+        spec = importlib.util.spec_from_file_location(
+            name, REPO_ROOT / "__init__.py",
+            submodule_search_locations=[root])
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with mock.patch.dict(
+                        os.environ, {"PROACTIVITY_DATA_DIR": tmp}):
+                    spec.loader.exec_module(module)
+                    ctx = FakeCtx()
+                    module.register(ctx)
+                    try:
+                        handler = ctx.tools[
+                            "proactivity_resolve_pending"]
+                        with mock.patch.object(
+                                StateStore, "log",
+                                side_effect=RuntimeError("db gone")):
+                            # Missing "id": the tool itself raises,
+                            # then the guarded log raises too. The
+                            # handler must still return its error.
+                            out = handler({})
+                        self.assertIn("proactivity tool error", out)
+                    finally:
+                        for callback in ctx.unload_callbacks:
+                            callback()
+        finally:
+            for key in [k for k in list(sys.modules)
+                        if k == name or k.startswith(name + ".")]:
+                del sys.modules[key]
+
+
+# ---------------------------------------------------------------- #3, #8
+
+class ErrorDispatchCtx:
+    """cronjob_manage stand-in whose mutations fail the way Hermes'
+    registry reports handler failures: a JSON error string."""
+
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = []
+
+    def dispatch_tool(self, name, args):
+        self.calls.append(dict(args))
+        if args.get("action") == "list":
+            return json.dumps({"jobs": []})
+        return self.payload
+
+
+class CronDispatchErrorTests(unittest.TestCase):
+    def test_error_payloads_raise_instead_of_reporting_success(self):
+        # Issue #8: {"success": false, ...} and {"error": ...}
+        # payloads are failures, not results.
+        from proactivity.triggers import DispatchCronBackend
+        for payload in (
+                json.dumps({"success": False, "error": "exploded"}),
+                json.dumps({"error": "exploded"})):
+            backend = DispatchCronBackend(ErrorDispatchCtx(payload))
+            with self.assertRaises(RuntimeError):
+                backend._dispatch({"action": "create", "name": "x"})
+
+    def test_failed_mutations_fall_back_to_manifest(self):
+        # Issue #3 and #8 together: when every create fails (the old
+        # monitor dict crashed cronjob_manage exactly this way),
+        # registration must fall back, never report jobs created.
+        ctx = ErrorDispatchCtx(
+            json.dumps({"success": False, "error": "bad monitor"}))
+        with tempfile.TemporaryDirectory() as tmp:
+            state = StateStore(Path(tmp) / "state.db")
+            try:
+                backend, lines = register_triggers(
+                    ctx, Config(data_dir=Path(tmp)), state)
+            finally:
+                state.close()
+            self.assertEqual(type(backend).__name__,
+                             "ManifestCronBackend")
+            self.assertTrue(
+                (Path(tmp) / "cron-jobs.json").exists())
+            self.assertFalse(any("created" in l for l in lines))
+
+
+# ---------------------------------------------------------------- #4
+
+class FinalResponseWordingTests(unittest.TestCase):
+    def test_final_response_text_is_not_pending_after_execution(self):
+        # Issue #4: in final_response mode the session runs the
+        # action first and only then sends this text, so it must not
+        # read "the session runs it and confirms".
+        prefs = Preferences(permits={"file_write"})
+        fx = EngineFixture(preferences=prefs)
+        try:
+            fx.state.set_watermark("fake", 1000.0)
+            fx.adapters["fake"].set_item(make_item(ts=2000.0))
+            brief = fx.engine.collect_brief("morning")
+            report = fx.engine.submit_candidates("morning", [{
+                "kind": "prepared", "summary": "Wrote the notes file",
+                "evidence": [{"source": "fake", "source_id": "a1"}],
+                "action": {"category": "file_write",
+                           "description": "Write the notes file"},
+            }], brief_id=brief["brief_id"],
+                delivery_mode="final_response")
+            self.assertEqual(len(report.to_execute), 1)
+            self.assertNotIn("Approved to run", report.final_response)
+            self.assertNotIn("runs it", report.final_response)
+            self.assertIn("Done: Wrote the notes file",
+                          report.final_response)
+        finally:
+            fx.cleanup()
+
+
+# ---------------------------------------------------------------- #6
+
+class ChangedResubmissionTests(unittest.TestCase):
+    def test_changed_candidate_resubmits_via_follow_up_brief(self):
+        # Issue #6: collect, submit, changed, resubmit must work end
+        # to end. The original brief is consumed by the first submit;
+        # the follow-up brief carries the fresh items.
+        fx = EngineFixture()
+        try:
+            fx.state.set_watermark("fake", 1000.0)
+            adapter = fx.adapters["fake"]
+            adapter.set_item(make_item(ts=2000.0, title="Old title"))
+            brief = fx.engine.collect_brief("morning")
+            adapter.set_item(make_item(ts=2000.0, title="New title"))
+            candidate = {
+                "kind": "information", "summary": "Deadline moved",
+                "evidence": [{"source": "fake", "source_id": "a1"}],
+            }
+            report = fx.engine.submit_candidates(
+                "morning", [candidate], brief_id=brief["brief_id"])
+            self.assertEqual(len(report.changed), 1)
+            self.assertIsNotNone(report.follow_up_brief_id)
+            self.assertEqual(report.delivered, [])
+            # The original brief is gone; resubmitting against it is
+            # the exact "unknown or expired" failure from the review.
+            with self.assertRaises(ValueError):
+                fx.engine.submit_candidates(
+                    "morning", [candidate], brief_id=brief["brief_id"])
+            rebuilt = dict(candidate, summary="Deadline moved to Friday")
+            report2 = fx.engine.submit_candidates(
+                "morning", [rebuilt],
+                brief_id=report.follow_up_brief_id)
+            self.assertEqual(report2.delivered,
+                             ["Deadline moved to Friday"])
+            self.assertTrue(fx.transport.sent)
+        finally:
+            fx.cleanup()
+
+
+class DeliveryTimeBlockTests(unittest.TestCase):
+    """Issue #6: the never-list is re-checked at delivery time, on
+    rebuilt text, on held candidates, and on action text."""
+
+    def _fx(self, never):
+        prefs = Preferences(never_about=never)
+        fx = EngineFixture(preferences=prefs)
+        fx.state.set_watermark("fake", 1000.0)
+        return fx
+
+    def test_rebuilt_candidate_is_block_checked(self):
+        fx = self._fx(["crypto"])
+        try:
+            adapter = fx.adapters["fake"]
+            adapter.set_item(make_item(ts=2000.0, title="Version one"))
+
+            def judge(arg):
+                if "rebuild" in arg:
+                    fresh = Item.from_dict(
+                        arg["rebuild"]["fresh_items"][0])
+                    return [Candidate(
+                        kind="information",
+                        summary="Crypto scams surge", evidence=[fresh])]
+                item = Item.from_dict(arg["items"][0])
+                adapter.set_item(
+                    make_item(ts=2000.0, title="Version two"))
+                return [Candidate(kind="information",
+                                  summary="Deadline moved",
+                                  evidence=[item])]
+
+            report = fx.engine.run_look("morning", judge=judge)
+            self.assertEqual(report.delivered, [])
+            self.assertEqual(report.blocked_by_preferences, 1)
+            self.assertEqual(fx.transport.sent, [])
+        finally:
+            fx.cleanup()
+
+    def test_rebuild_without_evidence_is_dropped(self):
+        # Issue #6: a rebuild must carry evidence on non-lookback
+        # looks, not merely avoid unresolved citations.
+        fx = self._fx([])
+        try:
+            adapter = fx.adapters["fake"]
+            adapter.set_item(make_item(ts=2000.0, title="Version one"))
+
+            def judge(arg):
+                if "rebuild" in arg:
+                    return [Candidate(kind="information",
+                                      summary="A fresh claim",
+                                      evidence=[])]
+                item = Item.from_dict(arg["items"][0])
+                adapter.set_item(
+                    make_item(ts=2000.0, title="Version two"))
+                return [Candidate(kind="information",
+                                  summary="Deadline moved",
+                                  evidence=[item])]
+
+            report = fx.engine.run_look("morning", judge=judge)
+            self.assertEqual(report.dropped, 1)
+            self.assertEqual(report.delivered, [])
+        finally:
+            fx.cleanup()
+
+    def test_held_candidate_is_block_checked_on_retry(self):
+        prefs = Preferences()
+        fx = EngineFixture(preferences=prefs)
+        try:
+            fx.state.set_watermark("fake", 1000.0)
+            adapter = fx.adapters["fake"]
+            adapter.set_item(make_item(ts=2000.0))
+
+            def judge(brief):
+                adapter.available = False  # verification will fail
+                return [Candidate(
+                    kind="information", summary="Crypto party tonight",
+                    evidence=[Item.from_dict(brief["items"][0])])]
+
+            first = fx.engine.run_look("morning", judge=judge)
+            self.assertEqual(first.held, 1)
+            # The topic joins the never list while the candidate sits
+            # held; the retry must honor it.
+            prefs.never_about.append("crypto")
+            adapter.available = True
+            second = fx.engine.run_look("afternoon")
+            self.assertEqual(second.delivered, [])
+            self.assertEqual(second.blocked_by_preferences, 1)
+            self.assertEqual(fx.transport.sent, [])
+        finally:
+            fx.cleanup()
+
+    def test_action_text_is_block_checked(self):
+        fx = self._fx(["crypto"])
+        try:
+            fx.adapters["fake"].set_item(make_item(ts=2000.0))
+
+            def judge(brief):
+                return [Candidate(
+                    kind="prepared", summary="Notes are ready",
+                    evidence=[Item.from_dict(brief["items"][0])],
+                    action={"category": "note",
+                            "description": "Summarize the crypto feed"})]
+
+            report = fx.engine.run_look("morning", judge=judge)
+            self.assertEqual(report.blocked_by_preferences, 1)
+            self.assertEqual(report.delivered, [])
+            self.assertEqual(fx.transport.sent, [])
+        finally:
+            fx.cleanup()
+
+
+# ---------------------------------------------------------------- #10
+
+class BlockedBoundaryTests(unittest.TestCase):
+    def test_needles_with_punctuation_edges(self):
+        # Issue #10: \b cannot bound a needle that starts or ends
+        # with a non-word character.
+        prefs = Preferences(never_about=["C++", "#crypto", "@spam.com"])
+        self.assertTrue(prefs.is_blocked("New C++ course announced"))
+        self.assertTrue(prefs.is_blocked("I love C++."))
+        self.assertTrue(prefs.is_blocked("all about #crypto today"))
+        self.assertFalse(prefs.is_blocked("#cryptography weekly"))
+        self.assertTrue(prefs.is_blocked("mail from @spam.com today"))
+
+    def test_word_needles_still_respect_boundaries(self):
+        prefs = Preferences(never_about=["art"])
+        self.assertTrue(prefs.is_blocked("the art show"))
+        self.assertFalse(prefs.is_blocked("Party starts at 7"))
+
+
+# ---------------------------------------------------------------- #11
+
+class DryRunExecutorTests(unittest.TestCase):
+    def test_dry_run_never_calls_the_executor(self):
+        # Issue #11: dry run plus a permitted action plus an executor
+        # must produce zero executor calls and no "Done" claim.
+        prefs = Preferences(permits={"file_write"})
+        fx = EngineFixture(preferences=prefs, dry_run=True)
+        try:
+            fx.state.set_watermark("fake", 1000.0)
+            fx.adapters["fake"].set_item(make_item(ts=2000.0))
+            ran = []
+
+            def judge(brief):
+                return [Candidate(
+                    kind="prepared", summary="Wrote the notes file",
+                    evidence=[Item.from_dict(brief["items"][0])],
+                    action={"category": "file_write",
+                            "description": "Write the notes file"})]
+
+            report = fx.engine.run_look(
+                "morning", judge=judge,
+                executor=lambda c: ran.append(c))
+            self.assertEqual(ran, [])
+            self.assertEqual(report.executed, [])
+            self.assertNotIn("Done:", report.text)
+            self.assertEqual(fx.state.list_pending(), [])
+        finally:
+            fx.cleanup()
+
+
+# ---------------------------------------------------------------- #13
+
+class PermitNormalizationTests(unittest.TestCase):
+    def test_add_and_remove_permit_share_a_normalized_form(self):
+        # Issue #13: add_permit("File-Write") then
+        # remove_permit("file_write") must address the same entry.
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs_file = PreferencesFile(Path(tmp) / "PROACTIVITY.md")
+            prefs_file.update("add_permit", "File-Write")
+            self.assertEqual(prefs_file.load().permits, {"file_write"})
+            prefs_file.update("remove_permit", "file_write")
+            self.assertEqual(prefs_file.load().permits, set())
+            prefs_file.update("add_permit", "file_write")
+            prefs_file.update("remove_permit", "File-Write")
+            self.assertEqual(prefs_file.load().permits, set())
+
+
+# ---------------------------------------------------------------- #14
+
+ICAL_QUOTED_TZID = """BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:evt-quoted
+SUMMARY: Quoted zone
+DTSTART;TZID="America/Chicago":20261220T090000
+DTSTAMP:20261214T120000Z
+END:VEVENT
+END:VCALENDAR
+"""
+
+ICAL_STAMPS = """BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:evt-stamps
+SUMMARY: Both stamps
+DTSTART:20261220T150000Z
+LAST-MODIFIED:20261201T000000Z
+DTSTAMP:20261214T120000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:evt-stamp-only
+SUMMARY: Stamp only
+DTSTART:20261220T150000Z
+DTSTAMP:20261210T120000Z
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+class CalDAVRoundTwoTests(unittest.TestCase):
+    def test_quoted_tzid_is_unquoted(self):
+        # Issue #14: RFC 5545 quoted parameter values, as emitted by
+        # Outlook and Exchange. December in Chicago is UTC-6, so
+        # 09:00 local is 15:00 UTC.
+        events = parse_vevents(ICAL_QUOTED_TZID)
+        self.assertEqual(len(events), 1)
+        expected = datetime(2026, 12, 20, 15, 0,
+                            tzinfo=timezone.utc).timestamp()
+        self.assertEqual(events[0]["dtstart"], expected)
+
+    def test_changed_ts_prefers_last_modified(self):
+        # Issue #14: a server that regenerates DTSTAMP on every
+        # response must not make every event look changed.
+        events = {e["uid"]: e for e in parse_vevents(ICAL_STAMPS)}
+        expected_lm = datetime(2026, 12, 1,
+                               tzinfo=timezone.utc).timestamp()
+        self.assertEqual(events["evt-stamps"]["changed_ts"], expected_lm)
+        expected_stamp = datetime(2026, 12, 10, 12, 0,
+                                  tzinfo=timezone.utc).timestamp()
+        self.assertEqual(events["evt-stamp-only"]["changed_ts"],
+                         expected_stamp)
+
+    def test_poll_invalidates_the_fetch_cache(self):
+        # Issue #14: after a poll, fetch must not verify against the
+        # snapshot cached before it.
+        ical_v1 = ICAL_STAMPS.replace("Both stamps", "First version")
+        ical_v2 = ICAL_STAMPS.replace("Both stamps", "Second version")
+        responses = [ical_v1, ical_v1, ical_v2, ical_v2]
+        calls = []
+
+        def request(url, body, headers):
+            calls.append(1)
+            return caldav_xml(responses[min(len(calls) - 1, 3)])
+
+        adapter = CalendarAdapter({
+            "url": "https://cal.example.com/cal/", "_request": request})
+        self.assertEqual(adapter.fetch("evt-stamps").payload["summary"],
+                         "First version")
+        self.assertEqual(adapter.fetch("evt-stamps").payload["summary"],
+                         "First version")
+        self.assertEqual(len(calls), 1)  # second fetch hit the cache
+        adapter.poll(0.0)
+        self.assertEqual(adapter.fetch("evt-stamps").payload["summary"],
+                         "Second version")
+
+
+# ---------------------------------------------------------------- #15
+
+class StrictIMAP:
+    """A real-server stand-in: the UID appears in a fetch response
+    only when the fetch spec asks for it (issue #15)."""
+
+    def __init__(self, header, uidvalidity="4242", uid=7):
+        self.header = header
+        self.uidvalidity = uidvalidity
+        self.uid_num = uid
+        self.specs = []
+
+    def select(self, folder, readonly=False):
+        return "OK", [b"1"]
+
+    def response(self, code):
+        return code, [self.uidvalidity.encode()]
+
+    def search(self, charset, criteria):
+        return "OK", [b"1"]
+
+    def fetch(self, num, spec):
+        self.specs.append(spec)
+        uid_part = f"UID {self.uid_num} " if "UID" in spec else ""
+        meta = (f'1 ({uid_part}INTERNALDATE "14-Dec-2026 10:00:00 '
+                '+0000" BODY[HEADER] {120})').encode()
+        return "OK", [(meta, self.header)]
+
+    def uid(self, command, uid, spec):
+        return self.fetch(uid, spec)
+
+    def logout(self):
+        pass
+
+
+class IMAPRoundTwoTests(unittest.TestCase):
+    def _adapter(self, fake):
+        return EmailAdapter({
+            "host": "imap.example.com", "username": "u@example.com",
+            "_connect_factory": lambda: fake,
+        })
+
+    def test_poll_requests_uid_so_id_less_messages_survive(self):
+        # Issue #15: without UID in the fetch spec, a real server
+        # omits it and messages without a Message-ID are dropped.
+        fake = StrictIMAP(NOID_HEADER)
+        adapter = self._adapter(fake)
+        since = datetime(2026, 12, 13, tzinfo=timezone.utc).timestamp()
+        items = adapter.poll(since)
+        self.assertIn("UID", fake.specs[0])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].source_id, "uid:4242:7")
+
+    def test_fetch_rejects_a_stale_uidvalidity(self):
+        # Issue #15: the mailbox was recreated (UIDVALIDITY moved),
+        # so the UID in the stored id names a different message now.
+        fake = StrictIMAP(NOID_HEADER, uidvalidity="9999")
+        adapter = self._adapter(fake)
+        self.assertIsNone(adapter.fetch("uid:4242:7"))
+        matching = StrictIMAP(NOID_HEADER, uidvalidity="4242")
+        adapter = self._adapter(matching)
+        self.assertIsNotNone(adapter.fetch("uid:4242:7"))
 
 
 if __name__ == "__main__":

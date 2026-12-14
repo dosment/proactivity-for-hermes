@@ -26,6 +26,8 @@ from datetime import date
 from pathlib import Path
 from typing import Optional
 
+from .gates import normalize_category
+
 SECTION_TELL = "Tell me about"
 SECTION_NEVER = "Never tell me about"
 SECTION_WINDOWS = "Delivery windows"
@@ -73,13 +75,23 @@ class Preferences:
         """True when `text` matches a Never tell me about entry.
 
         Matching is on word boundaries (issue #10): a never-entry of
-        "art" blocks "the art show" but not "Party starts at 7".
+        "art" blocks "the art show" but not "Party starts at 7". The
+        boundary is a lookaround applied only where the needle's edge
+        character is a word character: a plain \\b on both ends can
+        never match needles that start or end with punctuation
+        ("C++", "#crypto", "@spam.com"), because there is no word
+        boundary between two non-word characters.
         """
         low = text.lower()
         for entry in self.never_about:
             needle = entry.strip().lower()
-            if needle and re.search(
-                    r"\b" + re.escape(needle) + r"\b", low):
+            if not needle:
+                continue
+            prefix = r"(?<!\w)" if (needle[0].isalnum()
+                                    or needle[0] == "_") else ""
+            suffix = r"(?!\w)" if (needle[-1].isalnum()
+                                   or needle[-1] == "_") else ""
+            if re.search(prefix + re.escape(needle) + suffix, low):
                 return True
         return False
 
@@ -223,10 +235,22 @@ class PreferencesFile:
                 prefs.never_about.append(value)
         elif action == "add_permit":
             need_value()
-            prefs.permits.add(value)
+            # Permits are categories, and categories compare in
+            # normalized form (issue #13): store the canonical form
+            # and drop any raw spelling of the same category, so
+            # add_permit("File-Write") and remove_permit("file_write")
+            # address the same entry.
+            category = normalize_category(value)
+            prefs.permits = {
+                p for p in prefs.permits
+                if normalize_category(p) != category}
+            prefs.permits.add(category)
         elif action == "remove_permit":
             need_value()
-            prefs.permits.discard(value)
+            category = normalize_category(value)
+            prefs.permits = {
+                p for p in prefs.permits
+                if normalize_category(p) != category}
         elif action == "add_window":
             need_value()
             if value not in prefs.windows:

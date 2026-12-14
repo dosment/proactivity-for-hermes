@@ -133,17 +133,18 @@ fixed on the `fix/review-issues` branch. The calls worth recording:
 - **Deferred persistence.** Pending actions and permitted-action
   hand-backs are written only after delivery is assured, and a failed
   delivery consumes nothing at all (issue #18). One exception: in the
-  code-driven path an injected executor still runs during the gate,
-  before delivery, because its output may be the content; installs
-  wiring their own executor own that ordering.
-- **Cron monitor field.** The look-back sweep job carries a
-  `monitor` pre-check naming the `proactivity_lookback_due` tool
-  (issue #3). The exact monitor schema is the one Hermes surface the
-  review named without specifying; the dispatch backend drops
-  optional fields and retries once if a Hermes version rejects them,
-  and the sweep prompt independently checks the due tool first and
-  goes silent, so an unverified schema cannot break registration or
-  cause noisy ticks.
+  code-driven path an injected executor still runs before delivery
+  (in the look's finish step, once the gate has rendered its
+  verdict), because its output may be the content; installs wiring
+  their own executor own that ordering. It never runs in a dry run
+  (issue #11, round 2).
+- **Cron monitor field.** The look-back sweep job originally
+  carried a `monitor` pre-check naming the
+  `proactivity_lookback_due` tool (issue #3), in the dict form
+  `{"tool": ..., "condition": ...}`. The re-review (round 2 below)
+  verified against Hermes source that this was wrong in a way that
+  broke registration; see entry 10 for the correction. The sweep now
+  relies on its prompt's due check alone.
 - **Floating iCalendar times.** TZID times now parse in their zone;
   floating times and plain dates parse as UTC so results never
   depend on the host's local zone (issue #14). A fuller CalDAV
@@ -158,3 +159,62 @@ fixed on the `fix/review-issues` branch. The calls worth recording:
   `plugins.isolation: host` (issue #24). Scheduled looks do not use
   post_message, but the plugin as a whole stays in-process until
   Hermes offers another live-chat channel.
+
+## 10. Re-review fixes, 2026-12-14 round 2 (issues #1, #3, #4, #6, #8, #10, #11, #13, #14, #15)
+
+The reviewers re-checked the fix branch and found leftovers; all are
+fixed on the same branch, each with a regression test.
+
+- **Cron monitor: removed, not converted (issue #3).** Verified
+  against Hermes source, `monitor` must be a string: a script path
+  or an http(s) URL. The dict form crashed `cronjob_manage` with
+  AttributeError, and because dispatch error payloads were not being
+  parsed (issue #8), the sweep job silently failed to be created.
+  The two candidate fixes were a plugin-written check script in the
+  data dir, or no monitor at all. Removal won: the script's contract
+  (how Hermes runs it, what its exit code or output must look like)
+  is not documented well enough to trust, and a misread contract
+  could do worse than a wasted tick, while the sweep prompt already
+  calls `proactivity_lookback_due` first and answers [SILENT] when
+  nothing is due. Worst case is a harmless empty tick, which is the
+  outcome the design requires.
+- **Dispatch errors are failures (issue #8).** Hermes'
+  registry.dispatch catches handler exceptions and returns JSON
+  error strings (`{"error": ...}`, `{"success": false, ...}`)
+  instead of raising. `_dispatch` now parses those payloads and
+  raises, so the trimmed-retry and manifest fallback fire, and a
+  failed create or update is never logged as success. The same round
+  replaced the unknown `continuable` job argument with the real
+  `attach_to_session`.
+- **Resubmission briefs (issue #6).** A submit that reports changed
+  candidates now also persists a one-shot follow-up brief holding
+  their fresh items (`follow_up_brief_id` in the report); the
+  session resubmits once against it. The consumed original brief
+  still errors, as it should. The never-list is also re-checked at
+  delivery time, over summary, detail, and action text, so rebuilt
+  candidates and candidates held across a preferences change cannot
+  slip a blocked topic through; and a rebuild must carry evidence,
+  like any other candidate.
+- **Dry run means no side effects (issue #11).**
+  `PermissionsGate.apply(persist=False)` no longer runs the executor
+  on the execute branch; it only renders verdicts, as its docstring
+  always said. The look's finish step runs an injected executor
+  itself, and only when the run is not a dry run.
+- **Final-response wording (issue #4).** In final_response mode the
+  delivered text is sent after the session has run its permitted
+  actions and resolved them done, so those lines now read as
+  completed ("Done: ... (run by the session under your standing
+  permit)") instead of describing a run still to come. The router
+  mode text, delivered before the session acts, keeps its
+  forward-looking wording.
+- **Adapter details.** CalDAV: quoted TZID parameter values are
+  unquoted (issue #14); changed_ts prefers LAST-MODIFIED and uses
+  DTSTAMP only as a fallback, so servers that regenerate DTSTAMP do
+  not flap every event; poll() invalidates the fetch cache. IMAP:
+  the header fetch spec requests UID explicitly, and fetch() of a
+  `uid:` id refuses when the mailbox's UIDVALIDITY no longer matches
+  the one minted into the id (issue #15). Preferences: permit
+  add/remove normalize category names (issue #13), and never-list
+  matching uses edge-aware lookarounds so entries like `C++` and
+  `#crypto` can match at all (issue #10). The tool-error wrapper in
+  `__init__.py` guards its own failure logging (issue #1).
