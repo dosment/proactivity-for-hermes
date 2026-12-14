@@ -64,6 +64,11 @@ plugins (`<HERMES_HOME>/plugin-data/proactivity`) by default, or
 `$PROACTIVITY_DATA_DIR` when set. It holds `config.json`,
 `PROACTIVITY.md`, `state.db`, and `tasks.json`.
 
+The plugin also writes a small look-back monitor script to
+`<HERMES_HOME>/scripts/proactivity-lookback-monitor.py`. If you
+disable or uninstall the plugin, remove that file (and any remaining
+`proactivity-*` cron jobs) to clean up completely.
+
 A malformed `config.json` never stops the plugin loading: the bad
 value falls back to its default and the problem shows up as
 `config_error` in the status tool.
