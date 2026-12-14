@@ -18,7 +18,9 @@ from typing import Optional
 from .adapters import build_adapters
 from .config import Config
 from .delivery import DeliveryRouter, hermes_transport
-from .gates import check_pending_evidence, normalize_category
+from .gates import (check_pending_evidence, normalize_category,
+                    normalize_topic)
+from .look import TUNE_COOLDOWN_SECONDS
 from .look import LookEngine
 from .preferences import PreferencesFile
 from .state import StateStore
@@ -72,6 +74,7 @@ class PluginRuntime:
                 self.config.urgent.get("override_quiet_hours", False)),
             tz=self.config.timezone or None,
             artifacts_dir=self.config.data_dir / "artifacts",
+            prefs_file=self.prefs_file,
         )
         self.cron_backend = None
         self.cron_lines: list[str] = []
@@ -268,6 +271,8 @@ class PluginRuntime:
             "paused_until": self.preferences.paused_until,
             "level": self.preferences.level,
             "quiet_hours": self.preferences.quiet_hours,
+            "less_about": self.preferences.less_about,
+            "auto_tune": self.preferences.auto_tune,
             "goals": self.preferences.goals,
             "permits": sorted(self.preferences.permits),
             "adapters": list(self.adapters.keys()),
@@ -486,6 +491,9 @@ class PluginRuntime:
         if entry is None:
             return _json({"error": f"no pending action #{pending_id}"})
         status = entry["status"]
+        if entry["category"] == "update_preference" \
+                and decision in ("approve", "decline"):
+            return self._resolve_preference(entry, decision)
         if decision == "approve":
             if status != "pending":
                 return _json({
@@ -561,6 +569,85 @@ class PluginRuntime:
             return _json({"id": pending_id, "status": decision})
         return _json({"error": f"unknown decision: {decision}"})
 
+    # Operations a parked update_preference may apply. Only adding or
+    # tightening: nothing proposed by a look removes or loosens a
+    # preference the user set (issue #54).
+    _PREFERENCE_OPS = ("add_never", "add_less", "less", "set_level")
+
+    def _resolve_preference(self, entry: dict, decision: str) -> str:
+        """Approve or decline a parked preference change in code, with
+        no model turn, so /proactivity approve works on its own."""
+        pid = int(entry["id"])
+        action = entry.get("action") or {}
+        op = str(action.get("operation", ""))
+        value = str(action.get("value", ""))
+        if decision == "decline":
+            if not self.state.transition_pending_status(
+                    pid, "pending", "declined"):
+                return _json({"error": f"cannot decline #{pid}: it is "
+                              "no longer pending"})
+            self.state.add_preference_change(
+                op, value, origin="proposal", status="declined",
+                signal=str(action.get("signal", "")),
+                cooldown_until=time.time() + TUNE_COOLDOWN_SECONDS)
+            return _json({"id": pid, "status": "declined",
+                          "note": "Not proposed again for 30 days."})
+        if op not in self._PREFERENCE_OPS:
+            return _json({"error": f"#{pid}: unsupported preference "
+                          f"operation {op!r}"})
+        previous = self.preferences.level
+        if op == "set_level":
+            order = ("off", "low", "normal", "high")
+            if value not in order or order.index(value) \
+                    >= order.index(previous):
+                return _json({"error": f"#{pid}: set_level may only "
+                              "lower the volume"})
+        if not self.state.transition_pending_status(
+                pid, "pending", "approved"):
+            return _json({"error": f"cannot approve #{pid}: it is no "
+                          "longer pending"})
+        self.prefs_file.update(op, value)
+        self.refresh_preferences()
+        change_id = self.state.add_preference_change(
+            op, value, origin="approved", status="active",
+            signal=str(action.get("signal", "")), previous=previous)
+        self.state.transition_pending_status(pid, "approved", "done")
+        self.state.log("info", "preference_applied",
+                       f"#{pid} {op} {value!r}")
+        return _json({"id": pid, "status": "done", "applied": op,
+                      "value": value, "change_id": change_id})
+
+    def tool_undo_tune(self, params: dict) -> str:
+        """Reverse an auto-tuned or approved preference change (issue
+        #54). Without an id, the most recent active change. An undone
+        change is not proposed again for 30 days."""
+        raw_id = (params or {}).get("id")
+        active = self.state.list_preference_changes("active")
+        if raw_id not in (None, ""):
+            change = self.state.get_preference_change(int(raw_id))
+            if change is None or change["status"] != "active":
+                return _json({"error": f"no active preference change "
+                              f"#{raw_id}"})
+        elif active:
+            change = active[-1]
+        else:
+            return _json({"error": "no preference change to undo"})
+        op, value = change["operation"], change["value"]
+        if op == "add_less":
+            self.prefs_file.update("remove_less", value)
+        elif op == "add_never":
+            self.prefs_file.update("remove_never", value)
+        elif op in ("less", "set_level") and change.get("previous"):
+            self.prefs_file.update("set_level", change["previous"])
+        self.refresh_preferences()
+        self.state.set_preference_change_status(
+            change["id"], "undone",
+            cooldown_until=time.time() + TUNE_COOLDOWN_SECONDS)
+        self.state.log("info", "preference_undone",
+                       f"#{change['id']} {op} {value!r}")
+        return _json({"ok": True, "undone": change["id"],
+                      "operation": op, "value": value})
+
     def tool_update_preferences(self, params: dict) -> str:
         action = str(params["action"])
         value = str(params.get("value", ""))
@@ -576,6 +663,8 @@ class PluginRuntime:
             "ok": True,
             "tell_about": prefs.tell_about,
             "never_about": prefs.never_about,
+            "less_about": prefs.less_about,
+            "auto_tune": prefs.auto_tune,
             "goals": prefs.goals,
             "archived_goals": prefs.archived_goals,
             "windows": prefs.windows,
@@ -682,11 +771,26 @@ class PluginRuntime:
                 parts.append("filtered: " + ", ".join(counts))
             detail = " | ".join(parts) if parts else "nothing to surface"
             lines.append(f"- [{when}] {item['window']} look: {detail}")
+        changes = self.state.list_preference_changes(since_ts=since_ts)
+        if changes:
+            lines.append("Preference changes:")
+            verbs = {"active": "applied", "undone": "undone",
+                     "decayed": "lapsed after 60 days",
+                     "declined": "declined"}
+            for ch in changes:
+                when = datetime.fromtimestamp(
+                    ch["updated_ts"] or ch["ts"]).strftime("%Y-%m-%d %H:%M")
+                why = f" ({ch['signal']})" if ch["signal"] else ""
+                lines.append(
+                    f"- [{when}] #{ch['id']} {ch['operation']} "
+                    f"{ch['value']!r}, {ch['origin']}, "
+                    f"{verbs.get(ch['status'], ch['status'])}{why}")
         if not timeline:
             lines.append("- No looks recorded in this period.")
         return _json({
             "period": period,
             "looks": timeline,
+            "preference_changes": changes,
             "summary_text": "\n".join(lines),
         })
 
@@ -695,18 +799,29 @@ class PluginRuntime:
         handled, not_useful, or never (adds a never-list entry in one step)."""
         delivered_id = int(params["delivered_id"])
         feedback = str(params["feedback"]).strip().lower()
-        if feedback not in ("handled", "not_useful", "never"):
+        if feedback not in ("handled", "not_useful", "never", "useful"):
             return _json({
-                "error": "feedback must be 'handled', 'not_useful', or 'never'"
+                "error": "feedback must be 'handled', 'not_useful', "
+                         "'useful', or 'never'"
             })
         row = self.state.get_delivered(delivered_id)
         if row is None:
             return _json({"error": f"no delivered item #{delivered_id}"})
-        topic = str(params.get("topic") or "").strip()
+        # Issue #54: feedback inherits the delivered item's topic and
+        # source when none is given, so it groups into patterns.
+        raw_topic = str(params.get("topic") or "").strip()
+        topic = normalize_topic(raw_topic) if raw_topic \
+            else str(row.get("topic") or "")
         if feedback == "never":
-            topic = topic or row["summary"]
-            self.prefs_file.update("add_never", topic)
+            never_value = raw_topic or topic or row["summary"]
+            self.prefs_file.update("add_never", never_value)
             self.refresh_preferences()
+            topic = topic or normalize_topic(never_value)
+        if feedback == "not_useful" and topic:
+            for ch in self.state.list_preference_changes("active"):
+                if ch["operation"] == "add_less" \
+                        and ch["value"].lower() == topic.lower():
+                    self.state.reinforce_preference_change(ch["id"])
         fid = self.state.record_feedback(
             delivered_id=delivered_id,
             feedback=feedback,
@@ -714,6 +829,7 @@ class PluginRuntime:
             summary=row["summary"],
             kind=row["kind"],
             refs=row["refs"],
+            source=str(row.get("source") or ""),
         )
         return _json({
             "ok": True,
@@ -760,6 +876,10 @@ class PluginRuntime:
             return f"Could not approve #{pending_id}: {raw['error']}"
         entry = self.state.get_pending(pending_id)
         summary = entry["summary"] if entry else f"action #{pending_id}"
+        if raw.get("status") == "done":
+            # Applied in code (preference changes, issue #54).
+            return (f"Applied #{pending_id}: {raw.get('applied')} "
+                    f"{raw.get('value')!r}. /proactivity undo reverses it.")
         injected = False
         inject_fn = getattr(self.ctx, "inject_message", None) \
             if self.ctx is not None else None
@@ -852,6 +972,14 @@ class PluginRuntime:
                 if "error" in out:
                     return _json(out)
                 return out["summary_text"]
+            if cmd == "undo":
+                arg = rest.strip()
+                if arg and not arg.isdigit():
+                    return "Usage: /proactivity undo [change id]"
+                return self.tool_undo_tune({"id": arg or None})
+            if cmd == "autotune":
+                return self.tool_update_preferences(
+                    {"action": "set_auto_tune", "value": rest})
             if cmd == "permits":
                 return self._format_permits()
             if cmd == "feedback":
@@ -859,7 +987,8 @@ class PluginRuntime:
                 if len(fb_parts) < 2 or not fb_parts[0].isdigit():
                     return _json({
                         "error": "Usage: /proactivity feedback "
-                                 "<delivered_id> <handled|not_useful|never> "
+                                 "<delivered_id> "
+                                 "<handled|not_useful|useful|never> "
                                  "[topic]"})
                 payload = {
                     "delivered_id": int(fb_parts[0]),
@@ -908,7 +1037,8 @@ class PluginRuntime:
             return _json({"error": str(exc)})
         return ("Usage: /proactivity [status|pending|decide|approve <id>|"
                 "decline <id>|log [today|week]|permits|"
-                "feedback <id> <handled|not_useful|never> [topic]|"
+                "feedback <id> <handled|not_useful|useful|never> [topic]|"
+                "undo [id]|autotune <soft|ask|off>|"
                 "goal <text>|ungoal <text>|never <topic>|tell <topic>|"
                 "permit <category>|unpermit <category>|"
                 "more|less|off|quiet <HH:MM-HH:MM|off>|"

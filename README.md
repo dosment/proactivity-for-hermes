@@ -53,6 +53,25 @@ each look (what matters, what to prepare, what to leave alone).
   after `held_max_attempts` tries (default 3). A candidate whose
   citations do not resolve to briefed items is rejected outright.
   Nothing source-backed is delivered unverified.
+- **Self-steering preferences.** Delivered items carry a short topic,
+  and feedback (`handled`, `not_useful`, `useful`, `never`) is counted
+  per topic in code. When one topic collects 3+ `not_useful` marks in
+  30 days (and more than `useful` marks), the next scheduled look that
+  is sending something anyway adds it to `## Less about` and says so:
+  "Tuned: fewer hubspot ticket updates items (4 marked not useful in
+  30 days). Reply 'undo' to reverse." Less-about topics are
+  deprioritised, not blocked: below `high`, pure information on them
+  is dropped, and anything with a deadline, decision, action or goal
+  link is ranked last. Auto-tuned entries lapse after 60 days without
+  reinforcement (hand-written ones never do), every change shows in
+  `/proactivity log`, and "undo" or `/proactivity undo [id]` reverses
+  it with a 30-day cooldown. A topic that keeps drawing `not_useful`
+  after that is proposed for the never list as a parked
+  `update_preference` decision, applied in code on approval; global or
+  blocking changes are never applied unasked, and nothing ever removes
+  or loosens a preference you set. Topics on your tell list or goals
+  are never tuned. `auto_tune: soft` (default) | `ask` (park every
+  change) | `off` lives under `## Settings` (`/proactivity autotune`).
 - **Cross-source duplicates.** The same event seen in two sources (a
   HubSpot task and the Slack thread discussing it) is delivered once.
   The brief marks likely pairs with `possible_duplicate_of` (same
@@ -320,7 +339,8 @@ directory to override defaults:
 - `/proactivity status`, `/proactivity pending`, `/proactivity decide`
 - `/proactivity approve <id>`, `/proactivity decline <id>`
 - `/proactivity log [today|week]`, `/proactivity permits`
-- `/proactivity feedback <delivered_id> <handled|not_useful|never> [topic]`
+- `/proactivity feedback <delivered_id> <handled|not_useful|useful|never> [topic]`
+- `/proactivity undo [id]`, `/proactivity autotune <soft|ask|off>`
 - `/proactivity goal <text>`, `/proactivity ungoal <text>`
 - `/proactivity never <topic>`, `/proactivity tell <topic>`
 - `/proactivity permit <category>`, `/proactivity unpermit <category>`
@@ -339,7 +359,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
- tests, all passing. The suite covers dedupe and watermark
+268 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,

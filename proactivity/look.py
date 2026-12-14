@@ -53,10 +53,16 @@ from . import health as source_health
 from .gates import (ActionVerdict, Candidate, Judge, PermissionsGate,
                     VerificationGate, VerifiedCandidate,
                     check_pending_evidence, normalize_category)
-from .preferences import Preferences
+from .preferences import Preferences, _match_entry
 from .state import StateStore
 
 LOW_LEVEL_CAP = 2
+
+# Self-steering from feedback (issue #54).
+TUNE_MIN_NOT_USEFUL = 3          # not_useful marks on one topic
+TUNE_WINDOW_DAYS = 30.0
+TUNE_DECAY_SECONDS = 60 * 86400.0
+TUNE_COOLDOWN_SECONDS = 30 * 86400.0
 
 # Pending decision lifecycle (issue #56).
 PENDING_REMIND_AFTER = 24 * 3600.0      # parked at least this long
@@ -168,6 +174,12 @@ class LookReport:
     # Source health lines carried by this look (issue #55):
     # [{"source": str, "type": "notice"|"recovery", "text": str}, ...].
     health_notices: list = field(default_factory=list)
+    # Candidates held back by a "Less about" topic (issue #54).
+    deprioritized: int = 0
+    deprioritized_topics: list = field(default_factory=list)
+    # Preference change this look applied or proposed (issue #54):
+    # {"mode": "auto"|"park", "operation", "value", "signal", "id"}.
+    tune: Optional[dict] = None
     # Cross-source duplicates merged by the backstop (issue #57).
     merged: list = field(default_factory=list)
     # Sources whose one-time coverage note this look carried (#60).
@@ -211,6 +223,9 @@ class LookReport:
             "dry_run": self.dry_run,
             "artifacts": self.artifacts,
             "health_notices": self.health_notices,
+            "deprioritized": self.deprioritized,
+            "deprioritized_topics": self.deprioritized_topics,
+            "tune": self.tune,
             "merged": self.merged,
             "coverage_notes": self.coverage_notes,
             "reminded": self.reminded,
@@ -229,8 +244,12 @@ class LookEngine:
                  urgent_overrides_quiet_hours: bool = False,
                  now_fn: Optional[Callable[[], datetime]] = None,
                  tz=None,
-                 artifacts_dir: Optional[Path] = None):
+                 artifacts_dir: Optional[Path] = None,
+                 prefs_file=None):
         self.state = state
+        # PROACTIVITY.md writer for auto-tune (issue #54). Without one
+        # the engine never changes preferences on its own.
+        self.prefs_file = prefs_file
         self.adapters = adapters
         self.preferences = preferences
         self.router = router
@@ -524,6 +543,116 @@ class LookEngine:
         return (f"{n} earlier {noun} expired unanswered: "
                 + "; ".join(parts) + ".")
 
+    # -- self-steering (issue #54) -----------------------------------------
+
+    def _goal_linked(self, text: str) -> bool:
+        goals = [g.split(",", 1)[0].strip() for g in self.preferences.goals]
+        return _match_entry([g for g in goals if g], text) is not None
+
+    def _tune_conflicts(self, topic: str) -> bool:
+        """Never tune a topic the user asked to hear about, a goal, or
+        one already on the never list."""
+        p = self.preferences
+        for entries in (p.tell_about,
+                        [g.split(",", 1)[0].strip() for g in p.goals],
+                        p.never_about):
+            entries = [e for e in entries if e.strip()]
+            if _match_entry(entries, topic) is not None:
+                return True
+            if _match_entry([topic], " ".join(entries)) is not None:
+                return True
+        return False
+
+    def _pending_preference(self, operation: str, value: str) -> bool:
+        for row in self.state.list_pending():
+            act = row.get("action") or {}
+            if row["category"] == "update_preference" \
+                    and act.get("operation") == operation \
+                    and str(act.get("value", "")).lower() == value.lower():
+                return True
+        return False
+
+    def _plan_tune(self) -> Optional[dict]:
+        """At most one preference change per look, found by code from
+        aggregated feedback, never by the model's memory.
+
+        Soft mode adds a topic to "Less about" automatically (the
+        caller attaches a notice and records undo metadata); ask mode
+        parks the same change as a decision. A topic already in "Less
+        about" that keeps drawing not_useful marks escalates to a
+        parked add_never proposal: global or blocking changes are
+        never applied without the user. Nothing here ever removes or
+        loosens a preference.
+        """
+        mode = self.preferences.auto_tune
+        if mode == "off" or self.prefs_file is None:
+            return None
+        less = {e.lower() for e in self.preferences.less_about}
+        for pat in self.state.feedback_patterns(TUNE_WINDOW_DAYS):
+            topic = pat["topic"]
+            if pat["not_useful"] < TUNE_MIN_NOT_USEFUL \
+                    or pat["not_useful"] <= pat["useful"]:
+                continue
+            if self._tune_conflicts(topic):
+                continue
+            if topic.lower() in less:
+                since = None
+                for ch in self.state.list_preference_changes("active"):
+                    if ch["operation"] == "add_less" \
+                            and ch["value"].lower() == topic.lower():
+                        since = ch["ts"]
+                if since is None:
+                    continue  # hand-written entry: leave it alone
+                recent = [p for p in self.state.feedback_patterns(
+                    since_ts=since) if p["topic"] == topic]
+                n = recent[0]["not_useful"] if recent else 0
+                if n >= TUNE_MIN_NOT_USEFUL \
+                        and not self.state.preference_change_blocked(
+                            "add_never", topic) \
+                        and not self._pending_preference("add_never", topic):
+                    return {"mode": "park", "operation": "add_never",
+                            "value": topic,
+                            "signal": f"{n} more marked not useful since "
+                                      "it moved to Less about"}
+                continue
+            if self.state.preference_change_blocked("add_less", topic):
+                continue
+            signal = (f"{pat['not_useful']} marked not useful in "
+                      f"{int(TUNE_WINDOW_DAYS)} days")
+            if mode == "soft":
+                return {"mode": "auto", "operation": "add_less",
+                        "value": topic, "signal": signal}
+            if self._pending_preference("add_less", topic):
+                continue
+            return {"mode": "park", "operation": "add_less",
+                    "value": topic, "signal": signal}
+        return None
+
+    @staticmethod
+    def _tune_question(tune: dict) -> str:
+        if tune["operation"] == "add_never":
+            return (f"Stop surfacing {tune['value']} entirely? "
+                    f"({tune['signal']})")
+        return f"Show fewer {tune['value']} items? ({tune['signal']})"
+
+    def _decay_tunes(self) -> None:
+        """Auto-applied Less about entries lapse after 60 days without
+        reinforcement. Hand-written entries are never touched."""
+        if self.prefs_file is None:
+            return
+        now = time.time()
+        for ch in self.state.list_preference_changes("active"):
+            if ch["origin"] != "auto" or ch["operation"] != "add_less":
+                continue
+            if now - float(ch["reinforced_ts"] or ch["ts"]) \
+                    < TUNE_DECAY_SECONDS:
+                continue
+            self.preferences = self.prefs_file.update(
+                "remove_less", ch["value"])
+            self.state.set_preference_change_status(ch["id"], "decayed")
+            self.state.log("info", "preference_decayed",
+                           f"#{ch['id']} less about {ch['value']!r}")
+
     # -- brief ----------------------------------------------------------------
 
     def build_brief(self, window: str, items: list[Item],
@@ -551,6 +680,8 @@ class LookEngine:
             "preferences": {
                 "tell_about": self.preferences.tell_about,
                 "never_about": self.preferences.never_about,
+                "less_about": self.preferences.less_about,
+                "auto_tune": self.preferences.auto_tune,
                 "goals": self.preferences.goals,
                 "windows": self.preferences.windows,
                 "level": self.preferences.level,
@@ -558,6 +689,8 @@ class LookEngine:
                 "permits": sorted(self.preferences.permits),
             },
             "recent_feedback": self.state.recent_feedback(),
+            "feedback_patterns": self.state.feedback_patterns(
+                TUNE_WINDOW_DAYS),
             "approved_pending_execution": self.state.list_pending(
                 status="approved"),
         }
@@ -902,6 +1035,29 @@ class LookEngine:
         surviving = passed_now + held_passed
         capped_items: list[Item] = []
 
+        # Issue #54: "Less about" topics are deprioritised, not blocked.
+        # Below `high`, pure information on them (no action, decision,
+        # deadline, or goal link) is suppressed; everything else on them
+        # is ranked after other candidates.
+        if self.preferences.less_about:
+            plain: list[VerifiedCandidate] = []
+            later: list[VerifiedCandidate] = []
+            for vc in surviving:
+                c = vc.candidate
+                text = f"{self._block_text(c)} {c.topic}"
+                topic = self.preferences.deprioritized_by(text)
+                if topic is None:
+                    plain.append(vc)
+                elif self.preferences.level != "high" \
+                        and c.kind == "information" and not c.action \
+                        and not _has_deadline(c) \
+                        and not self._goal_linked(text):
+                    report.deprioritized += 1
+                    report.deprioritized_topics.append(topic)
+                else:
+                    later.append(vc)
+            surviving = plain + later
+
         # Issue #56: parked decisions get a lifecycle review on
         # scheduled looks. Reminders count against the volume cap.
         reminders: list[dict] = []
@@ -1116,6 +1272,41 @@ class LookEngine:
                 lines.append(h["text"])
                 report_entries.append({"type": "static", "text": h["text"]})
 
+        # Issue #54: one preference change per scheduled look. It rides
+        # a message the look is sending anyway, never a tune-only ping,
+        # and a parked proposal respects the low volume cap.
+        tune: Optional[dict] = None
+        if window not in ("urgent", "lookback") and lines:
+            tune = self._plan_tune()
+            if tune and tune["mode"] == "park" \
+                    and self.preferences.level == "low" \
+                    and len(surviving) + len(reminders) >= LOW_LEVEL_CAP:
+                tune = None
+        if tune is not None:
+            if tune["mode"] == "auto":
+                line = (f"Tuned: fewer {tune['value']} items "
+                        f"({tune['signal']}). Reply 'undo' to reverse, "
+                        "or /proactivity undo.")
+            else:
+                question = self._tune_question(tune)
+                pid = None
+                if not dry:
+                    pid = self.state.add_pending(
+                        category="update_preference", summary=question,
+                        action={"category": "update_preference",
+                                "operation": tune["operation"],
+                                "value": tune["value"],
+                                "signal": tune["signal"],
+                                "description": question})
+                    newly_created_pids.append(pid)
+                tune["id"] = pid
+                handle = f" (#{pid})" if pid is not None else ""
+                tail = (f" (reply, or /proactivity approve {pid} / "
+                        f"decline {pid})") if pid is not None else ""
+                line = f"Decision needed{handle}: {question}{tail}"
+            lines.append(line)
+            report_entries.append({"type": "static", "text": line})
+
         delivered_ok = True
         if lines:
             header = f"Proactivity {window} look:"
@@ -1143,6 +1334,7 @@ class LookEngine:
         report.delivered = delivered_summaries
         report.health_notices = health_lines
         report.coverage_notes = [c["source"] for c in coverage_lines]
+        report.tune = tune
         report.reminded = [r["entry"]["id"] for r in reminders]
         report.expired = [e["entry"]["id"] for e in expiries]
         report.artifacts = [
@@ -1166,6 +1358,20 @@ class LookEngine:
 
         route = "cron_final_response" \
             if delivery_mode == "final_response" else self.router.route
+        if tune is not None and tune["mode"] == "auto" \
+                and self.prefs_file is not None:
+            self.preferences = self.prefs_file.update(
+                tune["operation"], tune["value"])
+            tune["id"] = self.state.add_preference_change(
+                tune["operation"], tune["value"], origin="auto",
+                status="active", signal=tune["signal"])
+            self.state.log("info", "preference_tuned",
+                           f"#{tune['id']} less about {tune['value']!r}: "
+                           f"{tune['signal']}")
+        elif tune is not None and tune.get("id") is not None:
+            report.decisions.append(tune["id"])
+        if window not in ("urgent", "lookback"):
+            self._decay_tunes()
         for c in coverage_lines:
             self.state.mark_coverage_announced(c["source"])
         for rem in reminders:
@@ -1185,7 +1391,8 @@ class LookEngine:
         for verdict in verdicts:
             self.state.record_delivered(
                 verdict.candidate.kind, verdict.candidate.summary,
-                route, verdict.candidate.evidence_refs())
+                route, verdict.candidate.evidence_refs(),
+                topic=verdict.candidate.topic)
         for idx, _verdict in pending_verdicts:
             report.decisions.append(decision_pids[idx])
         for verdict, entry in execute_verdicts:
@@ -1257,6 +1464,8 @@ class LookEngine:
             "capped_by_level": report.capped_by_level,
             "health_notices": [h["text"] for h in report.health_notices],
             "merged": list(report.merged),
+            "tune": report.tune,
+            "deprioritized": report.deprioritized,
             "reminded_ids": list(report.reminded),
             "expired_ids": list(report.expired),
         })

@@ -86,6 +86,15 @@ The submit report is not just a receipt:
   it adds something new, and then say what changed. The plugin also
   merges near-identical candidates from different sources in code, but
   do not rely on it.
+- **Less about (`brief["preferences"]["less_about"]`):** topics to
+  deprioritise, not block. Raise items on them only when they carry a
+  deadline, a decision, an action, or a goal impact; the plugin drops
+  pure information on them in code below `high` and ranks the rest
+  last.
+- **Topics:** give every candidate a short lowercase `topic` of 2 to 3
+  words ("hubspot ticket updates", "client onboarding"). Reuse a topic
+  already in `recent_feedback` or `feedback_patterns` when it fits, so
+  feedback groups instead of fragmenting.
 - Respect `never_about` absolutely. The plugin also enforces it in
   code, but do not propose those candidates in the first place.
 - Respect `level` (`low`, `normal`, `high`), `quiet_hours`, and
@@ -151,7 +160,8 @@ Each candidate is a JSON object:
   "summary": "One plain sentence the user will read.",
   "detail": "Optional supporting detail.",
   "evidence": [{"source": "tasks", "source_id": "t1"}],
-  "action": {"category": "file_write", "description": "What would run."}
+  "action": {"category": "file_write", "description": "What would run."},
+  "topic": "lease renewal"
 }
 ```
 
@@ -168,7 +178,9 @@ Each candidate is a JSON object:
     `update_task`, `draft_reply`, `reminder`, `note`, `save_memory`.
   - Consequential (always park for the user's decision, permit list or
     not): `contact_person`, `send_message`, `spend_money`, `purchase`,
-    `delete`, `sign_up`, `irreversible`, `add_goal`.
+    `delete`, `sign_up`, `irreversible`, `add_goal`,
+    `update_preference` (created by the plugin from feedback patterns;
+    applied in code when the user approves).
   For `prepared` candidates (or actions carrying drafted text/briefings),
   put the full prepared content in `detail` or `action.content`: the
   plugin writes it to `<data_dir>/artifacts/<report_id>-<slug>.md` and
@@ -210,8 +222,25 @@ run a 10K by May 2027", or "you can do Y without asking", call
 `add_window`, `remove_window`, `set_level`, `more`, `less`,
 `set_quiet_hours`, `pause_until`, `resume`). `pause_until` takes an ISO
 date (YYYY-MM-DD); convert "Monday" to the actual date yourself.
+"Less of X" (fewer, not never) is `add_less`; "tune yourself less" or
+"ask me before changing my preferences" is `set_auto_tune` with `ask`
+or `off`.
 
 When the user reacts to a delivered item ("already handled that", "not
-useful", "never tell me about HOA again"), call `proactivity_feedback`
-with the `delivered_id` and `handled`, `not_useful`, or `never`. When
-they ask "what did you do this week?", call `proactivity_activity_log`.
+useful", "more like this", "never tell me about HOA again"), call
+`proactivity_feedback` with the `delivered_id` and `handled`,
+`not_useful`, `useful`, or `never`. The delivered item's topic is used
+when you give none. When they ask "what did you do this week?", call
+`proactivity_activity_log`.
+
+**Self-steering.** The plugin tunes itself from feedback patterns, in
+code: when one topic collects 3 or more `not_useful` marks in 30 days,
+a scheduled look adds it to `## Less about` and says so in a
+`Tuned: ...` line (or, with `auto_tune: ask`, parks it as a decision).
+A topic that keeps drawing `not_useful` after that is proposed for the
+never list as a decision; global or blocking changes are never applied
+without the user. When the user replies "undo" (or "put it back",
+"no, keep showing me those") after a `Tuned:` line, call
+`proactivity_undo_tune` (no id needed for the latest change). Do not
+propose `update_preference` decisions yourself from impressions; the
+plugin creates them from counted feedback.
