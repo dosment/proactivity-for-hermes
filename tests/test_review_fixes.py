@@ -305,7 +305,14 @@ class HeldCandidateTests(unittest.TestCase):
 
             fx.engine.run_look("morning", judge=judge)
             self.assertEqual(len(fx.state.list_held()), 1)
+            # Issue #55: the source is still down at the afternoon poll,
+            # so the attempt counter is frozen instead of expiring.
             fx.engine.run_look("afternoon", judge=lambda b: [])
+            self.assertEqual(len(fx.state.list_held()), 1)
+            # The poll recovers but the single item still cannot be
+            # fetched: now the attempt counts, and the row expires.
+            adapter.poll = lambda since: []
+            fx.engine.run_look("evening", judge=lambda b: [])
             self.assertEqual(fx.state.list_held(), [])
         finally:
             fx.cleanup()

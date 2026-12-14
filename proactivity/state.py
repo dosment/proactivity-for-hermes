@@ -14,6 +14,9 @@ Tables:
                    report_id, so finalize_report can render truthful
                    final_response text after actions execute
   run_log        failures and notable events; never shown to the user
+  source_health  per-source poll outcome from scheduled looks, so a
+                 broken source can be told apart from a quiet one
+                 (issue #55)
 
 The store is the reason the user never hears about the same item twice:
 a look only advances a watermark after its items were processed, and an
@@ -139,6 +142,17 @@ CREATE TABLE IF NOT EXISTS source_fingerprints (
     source TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL,
     updated_ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_health (
+    source TEXT PRIMARY KEY,
+    last_ok_ts REAL,
+    first_fail_ts REAL,
+    last_fail_ts REAL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_error_class TEXT NOT NULL DEFAULT '',
+    last_error_code TEXT NOT NULL DEFAULT '',
+    last_notified_ts REAL,
+    notified_outage_start_ts REAL
 );
 CREATE TABLE IF NOT EXISTS slack_active_threads (
     channel_id TEXT NOT NULL,
@@ -810,3 +824,83 @@ class StateStore:
             ).fetchall()
             self._conn.commit()
             return [str(r["thread_ts"]) for r in rows]
+
+    # -- per-source health (issue #55) ---------------------------------------
+
+    def record_source_ok(self, source: str,
+                         ts: Optional[float] = None) -> None:
+        """A scheduled look polled `source` successfully. Clears the
+        failure streak but keeps notified_outage_start_ts, so the next
+        delivered look can carry one recovery note."""
+        now = float(ts if ts is not None else time.time())
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO source_health (source, last_ok_ts)"
+                " VALUES (?, ?) ON CONFLICT(source) DO UPDATE SET"
+                " last_ok_ts = excluded.last_ok_ts,"
+                " first_fail_ts = NULL,"
+                " consecutive_failures = 0,"
+                " last_notified_ts = NULL",
+                (source, now),
+            )
+            self._conn.commit()
+
+    def record_source_failure(self, source: str, error_class: str,
+                              error_code: str = "",
+                              ts: Optional[float] = None) -> None:
+        """A scheduled look could not poll `source`. Only the sanitized
+        class and code are stored, never the exception text."""
+        now = float(ts if ts is not None else time.time())
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO source_health (source, first_fail_ts,"
+                " last_fail_ts, consecutive_failures, last_error_class,"
+                " last_error_code) VALUES (?, ?, ?, 1, ?, ?)"
+                " ON CONFLICT(source) DO UPDATE SET"
+                " first_fail_ts = COALESCE(first_fail_ts,"
+                "                          excluded.first_fail_ts),"
+                " last_fail_ts = excluded.last_fail_ts,"
+                " consecutive_failures = consecutive_failures + 1,"
+                " last_error_class = excluded.last_error_class,"
+                " last_error_code = excluded.last_error_code",
+                (source, now, now, str(error_class), str(error_code)),
+            )
+            self._conn.commit()
+
+    def get_source_health(self, source: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM source_health WHERE source = ?", (source,)
+            ).fetchone()
+            return None if row is None else dict(row)
+
+    def list_source_health(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM source_health ORDER BY source").fetchall()
+            return {r["source"]: dict(r) for r in rows}
+
+    def mark_health_notified(self, source: str,
+                             ts: Optional[float] = None) -> None:
+        """The user was told about this source's outage. Remembers the
+        outage start so recovery can be announced once."""
+        now = float(ts if ts is not None else time.time())
+        with self._lock:
+            self._conn.execute(
+                "UPDATE source_health SET last_notified_ts = ?,"
+                " notified_outage_start_ts = COALESCE("
+                "     notified_outage_start_ts, first_fail_ts)"
+                " WHERE source = ?",
+                (now, source),
+            )
+            self._conn.commit()
+
+    def clear_health_outage(self, source: str) -> None:
+        """The recovery note was delivered: forget the outage."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE source_health SET notified_outage_start_ts = NULL,"
+                " last_notified_ts = NULL WHERE source = ?",
+                (source,),
+            )
+            self._conn.commit()
