@@ -53,7 +53,14 @@ def register(ctx):
             try:
                 return fn(params or {})
             except Exception as exc:  # never raise into the host
-                runtime.state.log("error", "tool_failed", str(exc))
+                try:
+                    runtime.state.log("error", "tool_failed", str(exc))
+                except Exception:
+                    # The failure being reported may itself be a
+                    # state-store failure; logging it must not become
+                    # a second failure that escapes into Hermes
+                    # (issue #1).
+                    pass
                 return f"proactivity tool error: {exc}"
         return handler
 

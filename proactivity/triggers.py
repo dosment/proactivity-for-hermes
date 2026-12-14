@@ -25,13 +25,17 @@ therefore puts registration behind the CronBackend interface:
 Delivery targets: Hermes cron accepts comma-combined deliver targets
 (for example "origin,telegram"), so the `both` route maps to
 "origin,<channel>" on the job itself. Jobs preload the qualified
-proactivity skill (issue #21) and are continuable, so a reply to a
-"Decision needed" message lands in a session that has the context.
+proactivity skill (issue #21) and set attach_to_session, so a reply
+to a "Decision needed" message lands in a session that has the
+context. (An earlier build passed `continuable`, which Hermes flags
+as an unknown argument and ignores; issue #8.)
 
-The look-back sweep additionally carries a cron `monitor` pre-check
-naming the proactivity_lookback_due tool, and its prompt checks that
-tool first and goes silent when nothing is due, so an empty tick costs
-as little as Hermes allows (issue #3).
+The look-back sweep has no cron `monitor` pre-check: Hermes requires
+monitor to be a string (a script path or an http(s) URL), and the
+dict form an earlier build passed crashed cronjob_manage outright
+(issue #3). Instead the sweep prompt checks the
+proactivity_lookback_due tool first and goes silent when nothing is
+due, so an empty tick is a cheap, harmless no-op.
 
 The look prompts are deliberately thin. All deterministic work happens
 inside the plugin tools; the cron session contributes only judgment.
@@ -57,7 +61,8 @@ LOOK_PROMPT = (
     "execute_actions, run each one with your tools and then call "
     "proactivity_resolve_pending with decision \"done\" for its id. "
     "If the report lists changed candidates, resubmit each once with "
-    "its fresh_items as the evidence. Then make your final response "
+    "its fresh_items as the evidence, passing the report's "
+    "follow_up_brief_id as brief_id. Then make your final response "
     "exactly the report's final_response field, verbatim, with "
     "nothing added: it is either the gated message for the user or "
     "[SILENT], which Hermes treats as send nothing."
@@ -102,24 +107,23 @@ def desired_jobs(config: Config) -> list[dict]:
             "window": window,
             "deliver": deliver,
             "skills": [SKILL_NAME],
-            "continuable": True,
+            "attach_to_session": True,
             "wrap_response": "off",
         })
     jobs.append({
         "name": "proactivity-lookback-sweep",
-        # Every 15 minutes; the monitor pre-check and the due-check
-        # prompt keep empty ticks from burning a real look.
+        # Every 15 minutes; the due-check prompt keeps empty ticks
+        # from burning a real look. There is deliberately no cron
+        # `monitor` field: Hermes requires a string there (script
+        # path or URL), and a structured pre-check is not expressible
+        # in that form (issue #3, see DECISIONS.md).
         "schedule": "*/15 * * * *",
         "prompt": LOOKBACK_PROMPT,
         "window": "lookback",
         "deliver": deliver,
         "skills": [SKILL_NAME],
-        "continuable": True,
+        "attach_to_session": True,
         "wrap_response": "off",
-        # Hermes cron monitor pre-check: only wake the model when a
-        # look-back is actually due (issue #3).
-        "monitor": {"tool": "proactivity_lookback_due",
-                    "condition": "due > 0"},
     })
     return jobs
 
@@ -162,11 +166,33 @@ class DispatchCronBackend(CronBackend):
     TOOL_NAMES = ("cronjob_manage", "cronjob")
     # Fields a Hermes version might not accept on create/update; a
     # rejection mentioning arguments drops them and retries once.
-    OPTIONAL_FIELDS = ("skills", "continuable", "wrap_response", "monitor")
+    OPTIONAL_FIELDS = ("skills", "attach_to_session", "wrap_response")
 
     def __init__(self, ctx):
         self.ctx = ctx
         self.tool_name = self.TOOL_NAMES[0]
+
+    @staticmethod
+    def _raise_for_error_payload(result) -> None:
+        """Hermes' registry.dispatch catches handler exceptions and
+        returns them as JSON strings ({"error": ...} or
+        {"success": false, "error": ...}) instead of raising (issue
+        #8). Treat those payloads as the failures they are, so the
+        caller's retry and fallback logic actually fires and a failed
+        create or update is never reported as success."""
+        text = result if isinstance(result, str) else None
+        data = result if isinstance(result, dict) else None
+        if text is not None:
+            try:
+                parsed = json.loads(text)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                data = parsed
+        if isinstance(data, dict) and (
+                data.get("success") is False or "error" in data):
+            raise RuntimeError(
+                f"cron tool reported an error: {data.get('error')}")
 
     def _dispatch(self, args: dict):
         last_exc = None
@@ -179,6 +205,7 @@ class DispatchCronBackend(CronBackend):
             text = result if isinstance(result, str) else json.dumps(result)
             if "unknown tool" in text.lower():
                 continue
+            self._raise_for_error_payload(result)
             self.tool_name = name
             return result
         if last_exc is not None:

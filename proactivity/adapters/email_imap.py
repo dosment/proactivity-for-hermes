@@ -36,7 +36,11 @@ from .base import Item, SourceAdapter, SourceUnavailable
 
 _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-_HEADER_SPEC = "(INTERNALDATE BODY.PEEK[HEADER.FIELDS " \
+# UID is requested explicitly: real servers only include the UID in
+# a fetch response when it is asked for, and without it messages that
+# lack a Message-ID header cannot be given a stable id and are
+# dropped (issue #15).
+_HEADER_SPEC = "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS " \
                "(MESSAGE-ID SUBJECT FROM DATE)])"
 _TIMEOUT_SECONDS = 30
 
@@ -212,6 +216,14 @@ class EmailAdapter(SourceAdapter):
             if source_id.startswith("uid:"):
                 uid = source_id.rsplit(":", 1)[-1]
                 if not uid.isdigit():
+                    return None
+                # The id embeds the UIDVALIDITY it was minted under
+                # (issue #15): if the mailbox has been recreated
+                # since, the same UID now names a different message,
+                # and fetching it would verify against the wrong mail.
+                parts = source_id.split(":")
+                if len(parts) == 3 and parts[1] \
+                        and parts[1] != self._uidvalidity(conn):
                     return None
                 status, data = conn.uid("FETCH", uid, _HEADER_SPEC)
                 if status != "OK":

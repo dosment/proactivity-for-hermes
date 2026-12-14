@@ -80,6 +80,10 @@ class LookReport:
     delivery_failed: bool = False
     dry_run: bool = False
     brief_id: Optional[str] = None
+    # When the report lists changed candidates, a one-shot follow-up
+    # brief holding their fresh items, so the session can resubmit
+    # once against current facts (issue #6).
+    follow_up_brief_id: Optional[str] = None
     report_id: str = ""
     text: str = ""                                  # composed message
     # What a cron session must return verbatim as its final response:
@@ -91,6 +95,7 @@ class LookReport:
             "window": self.window,
             "report_id": self.report_id,
             "brief_id": self.brief_id,
+            "follow_up_brief_id": self.follow_up_brief_id,
             "paused": self.paused,
             "items_briefed": self.items_briefed,
             "candidates": self.candidates,
@@ -203,6 +208,17 @@ class LookEngine:
         brief["brief_id"] = brief_id
         return brief
 
+    @staticmethod
+    def _block_text(cand: Candidate) -> str:
+        """Everything the never-list check reads for a candidate:
+        summary, detail, and the proposed action's own text, so an
+        action cannot smuggle a blocked topic past the filter."""
+        parts = [cand.summary, cand.detail]
+        if cand.action:
+            parts.append(str(cand.action.get("description", "")))
+            parts.append(str(cand.action.get("category", "")))
+        return " ".join(parts)
+
     # -- candidate parsing ------------------------------------------------------
 
     @staticmethod
@@ -297,8 +313,7 @@ class LookEngine:
         # regardless of what the model proposed.
         visible: list[Candidate] = []
         for cand in candidates:
-            text = f"{cand.summary} {cand.detail}"
-            if self.preferences.is_blocked(text):
+            if self.preferences.is_blocked(self._block_text(cand)):
                 report.blocked_by_preferences += 1
             else:
                 visible.append(cand)
@@ -318,6 +333,25 @@ class LookEngine:
         report.changed.extend(held_changed)
         report.held = len(outcome.held) + still_held
 
+        # Issue #6: the never-list check runs again at delivery time
+        # on everything that passed verification. Rebuilt candidates
+        # are new text the first check never saw, and a topic may
+        # have been added to the never list while a candidate sat
+        # held; neither may slip through on the strength of the
+        # earlier check.
+        def unblocked(verified_list):
+            kept = []
+            for vc in verified_list:
+                if self.preferences.is_blocked(
+                        self._block_text(vc.candidate)):
+                    report.blocked_by_preferences += 1
+                else:
+                    kept.append(vc)
+            return kept
+
+        passed_now = unblocked(outcome.passed)
+        held_passed = unblocked(held_passed)
+
         # Persist newly held candidates (never in dry-run). This is
         # safe even if delivery later fails: nothing was delivered,
         # the candidate simply waits (issue #7).
@@ -330,7 +364,7 @@ class LookEngine:
 
         permits = PermissionsGate(self.state, self.preferences.permits)
         verdicts: list[ActionVerdict] = permits.apply(
-            outcome.passed + held_passed, executor=executor, persist=False)
+            passed_now + held_passed, executor=executor, persist=False)
 
         # Compose the message and the tentative outcome lists. State
         # changes for verdicts (pending rows, execution hand-back rows,
@@ -344,14 +378,40 @@ class LookEngine:
             if verdict.verdict == "execute":
                 if cand.action:
                     if executor is not None:
-                        report.executed.append(cand.summary)
-                        lines.append(f"Done: {cand.summary}")
+                        if dry:
+                            # Issue #11: a dry run performs nothing.
+                            # The gate was called with persist=False,
+                            # so the executor has not run; do not run
+                            # it here either, and do not claim "Done".
+                            lines.append(
+                                f"Would run: {cand.summary} "
+                                "(dry run; nothing was executed)")
+                        else:
+                            # Code-driven path: the gate rendered the
+                            # verdict only (persist=False), so the
+                            # executor runs here, before delivery,
+                            # because its output may be the content.
+                            executor(cand)
+                            report.executed.append(cand.summary)
+                            lines.append(f"Done: {cand.summary}")
                     else:
                         execute_verdicts.append(verdict)
-                        lines.append(
-                            f"Approved to run: {cand.summary} "
-                            "(permitted category; the session runs it "
-                            "and confirms)")
+                        if delivery_mode == "final_response":
+                            # Issue #4: this text is sent by the cron
+                            # session as its final response, which
+                            # happens only after the session has run
+                            # the action and resolved it done. Wording
+                            # that says "the session runs it" would
+                            # describe a pending state after the fact.
+                            lines.append(
+                                f"Done: {cand.summary} "
+                                "(run by the session under your "
+                                "standing permit)")
+                        else:
+                            lines.append(
+                                f"Approved to run: {cand.summary} "
+                                "(permitted category; the session runs it "
+                                "and confirms)")
                 else:
                     delivered_summaries.append(cand.summary)
                     lines.append(cand.summary)
@@ -513,4 +573,24 @@ class LookEngine:
                               lookback_ids=lookback_ids,
                               invalid_candidates=invalid)
         report.brief_id = resolved_id
+        if report.changed:
+            # Issue #6: the brief above is consumed, but changed
+            # candidates are only useful if the session can resubmit
+            # them once against the fresh facts. Park those fresh
+            # items in a one-shot follow-up brief; the resubmission
+            # resolves its evidence against them and consumes it the
+            # same way. Watermarks stay empty: nothing new was polled.
+            fresh_items: list[Item] = []
+            seen_keys: set = set()
+            for _cand, fresh in report.changed:
+                for item in fresh:
+                    if item.dedupe_key not in seen_keys:
+                        seen_keys.add(item.dedupe_key)
+                        fresh_items.append(item)
+            follow_id = uuid.uuid4().hex
+            self.state.save_brief(
+                follow_id, window,
+                [i.to_dict() for i in fresh_items], {}, lookback_ids)
+            self._window_briefs[window] = follow_id
+            report.follow_up_brief_id = follow_id
         return report

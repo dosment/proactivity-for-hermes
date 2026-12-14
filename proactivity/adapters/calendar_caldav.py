@@ -16,7 +16,8 @@ Config (under adapters.calendar in config.json):
   password_env: name of the environment variable holding the password
 
 poll(since) queries a window from (since - 7 days) to (+370 days) and
-returns events whose DTSTAMP or LAST-MODIFIED is after the watermark.
+returns events whose LAST-MODIFIED (or DTSTAMP, when a server omits
+LAST-MODIFIED) is after the watermark.
 
 Parser notes (issues #14 and #23):
   * Nested components (VALARM and friends) are tracked by depth, so a
@@ -31,7 +32,9 @@ Parser notes (issues #14 and #23):
     that regenerate it on every fetch (Google does) do not make the
     content hash flap; it only feeds the changed-since poll filter.
   * fetch() reuses one cached calendar query per minute instead of
-    downloading two years of calendar per evidence item.
+    downloading two years of calendar per evidence item; poll()
+    invalidates that cache, so a verification pass never reads a
+    snapshot older than the poll that opened the look.
 """
 
 from __future__ import annotations
@@ -91,6 +94,12 @@ def _split_prop(line: str) -> tuple[str, dict, str]:
     for part in parts[1:]:
         if "=" in part:
             key, val = part.split("=", 1)
+            # RFC 5545 allows quoted parameter values, and Outlook
+            # and Exchange emit them (TZID="America/Chicago"): the
+            # quotes are syntax, not part of the value (issue #14).
+            if len(val) >= 2 and val.startswith('"') \
+                    and val.endswith('"'):
+                val = val[1:-1]
             params[key.upper()] = val
     return name, params, value
 
@@ -168,8 +177,13 @@ def parse_vevents(ical_text: str) -> list[dict]:
             if ts is not None:
                 current[name.lower().replace("-", "_")] = ts
     for event in events:
-        event["changed_ts"] = max(
-            event.get("last_modified", 0.0), event.get("dtstamp", 0.0))
+        # LAST-MODIFIED is the change signal when the server provides
+        # it. DTSTAMP is only a fallback: some servers regenerate it
+        # on every response, and taking the max of the two made every
+        # event look changed on every poll (issue #14).
+        last_modified = event.get("last_modified")
+        event["changed_ts"] = last_modified if last_modified \
+            else event.get("dtstamp", 0.0)
     return events
 
 
@@ -260,6 +274,11 @@ class CalendarAdapter(SourceAdapter):
         )
 
     def poll(self, since: float) -> list[Item]:
+        # A poll is a fresh look at the server: drop the fetch cache
+        # so evidence checks after this poll cannot verify against a
+        # snapshot taken before it (issue #14). The cache still
+        # serves the fetches within one verification pass.
+        self._fetch_cache = None
         start = datetime.fromtimestamp(since, tz=timezone.utc) - timedelta(days=7)
         end = datetime.now(timezone.utc) + timedelta(days=370)
         return [self._to_item(e) for e in self._query_events(start, end)

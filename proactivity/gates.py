@@ -256,6 +256,14 @@ class VerificationGate:
             return None
         if rebuilt.unresolved_evidence:
             return None
+        if not rebuilt.evidence:
+            # A rebuild must rest on evidence too (issue #6): a judge
+            # that answers a changed candidate with an evidence-free
+            # rewrite has produced a new unverified claim, not a
+            # rebuild. Look-back candidates never reach this path
+            # (they carry no adapter evidence to change), so requiring
+            # evidence here costs them nothing.
+            return None
         return rebuilt
 
 
@@ -312,7 +320,12 @@ class PermissionsGate:
             if verdict == "park" and vc.candidate.action and persist:
                 pending_id = self._persist_pending(vc.candidate)
             elif verdict == "execute" and executor is not None \
-                    and vc.candidate.action:
+                    and persist and vc.candidate.action:
+                # The persist check belongs on this branch too (issue
+                # #11): with persist=False the caller is doing a dry
+                # run or deferring side effects until delivery is
+                # assured, and an executor firing here would perform
+                # real work the user was told would not happen.
                 executor(vc.candidate)
             verdicts.append(ActionVerdict(
                 candidate=vc.candidate, verdict=verdict,
