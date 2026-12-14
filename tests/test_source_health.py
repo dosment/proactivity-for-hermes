@@ -28,6 +28,30 @@ class ClassifyErrorTests(unittest.TestCase):
         for exc, expected in cases:
             self.assertEqual(health.classify_error(exc)[0], expected, exc)
 
+    def test_permission_and_wrapped_causes(self):
+        try:
+            try:
+                raise PermissionError("server not in mcp_allowlist")
+            except PermissionError as inner:
+                raise SourceUnavailable("MCP call failed") from inner
+        except SourceUnavailable as exc:
+            self.assertEqual(health.classify_error(exc),
+                             ("auth", "permission_denied"))
+        self.assertEqual(health.classify_error(FileNotFoundError("x"))[0],
+                         "other")
+        try:
+            try:
+                raise ConnectionResetError()
+            except ConnectionResetError as inner:
+                raise SourceUnavailable("poll failed") from inner
+        except SourceUnavailable as exc:
+            self.assertEqual(health.classify_error(exc)[0], "network")
+
+    def test_when_keeps_hour_zero_padding(self):
+        from datetime import datetime
+        ts = datetime(2026, 12, 15, 9, 5).timestamp()
+        self.assertEqual(health._when(ts), "Tue Dec 15, 09:05")
+
     def test_code_never_echoes_exception_text(self):
         exc = SourceUnavailable("HTTP 401 token=sk-SECRET-123")
         cls, code = health.classify_error(exc)
@@ -215,6 +239,40 @@ class HeldDuringOutageTests(unittest.TestCase):
             self.assertEqual(fx.state.list_held(), [])
         finally:
             fx.cleanup()
+
+    def test_notice_does_not_count_rows_aging_out_this_look(self):
+        fx = EngineFixture()
+        try:
+            fx.state.add_held("morning", {"candidate": {}, "items": [
+                make_item(ts=2000.0).to_dict()]})
+            fx.state._conn.execute(
+                "UPDATE held_candidates SET created_ts = ?",
+                (time.time() - 15 * 86400,))
+            self.assertEqual(fx.engine._held_counts_by_source(), {})
+        finally:
+            fx.cleanup()
+
+
+class ActivityLogTests(unittest.TestCase):
+    def test_health_only_look_shows_in_log(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from proactivity.config import Config
+        from proactivity.runtime import PluginRuntime
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = PluginRuntime(ctx=None, config=Config(data_dir=Path(tmp)))
+            try:
+                rt.state.record_look_history("r1", "morning", {
+                    "delivered": [], "health_notices": [
+                        "Source health: HubSpot has been unreachable"]})
+                text = json.loads(rt.tool_activity_log(
+                    {"period": "today"}))["summary_text"]
+                self.assertIn("source health: HubSpot has been unreachable",
+                              text)
+                self.assertNotIn("nothing to surface", text)
+            finally:
+                rt.close()
 
 
 class StatusTests(unittest.TestCase):
