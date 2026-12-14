@@ -155,8 +155,10 @@ it with your own tools, then call again with decision `done` (or
 
 If the user approved an action via `/proactivity approve <id>` (or
 `/proactivity decide`) and says "run #<id>" — or if a look's brief lists
-`approved_pending_execution` — call `proactivity_list_pending` with
-`status: "approved"`, execute the approved action with your tools, and
+`approved_pending_execution` — first call `proactivity_resolve_pending`
+with `decision: "claim"` to atomically move it from `approved` to
+`running` (stop if the claim fails because another session already
+claimed it). Execute the returned action payload with your tools, then
 close it via `proactivity_resolve_pending` (`done` or `failed`).
 
 ## Steering & feedback

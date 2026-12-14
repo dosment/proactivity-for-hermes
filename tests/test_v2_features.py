@@ -754,6 +754,62 @@ class PR42ReviewFixTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_atomic_claim_prevents_double_execution_across_two_stores(self):
+        # Concurrent queued turn and scheduled look racing to claim the
+        # same slash-approved action: only one wins approved -> running.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp))
+            rt1 = PluginRuntime(ctx=None, config=cfg)
+            rt2 = PluginRuntime(ctx=None, config=cfg)
+            try:
+                pid = rt1.state.add_pending(
+                    "send_message", "Send contract",
+                    {"category": "send_message", "description": "Send"})
+                rt1.state.transition_pending_status(pid, "pending", "approved")
+                r1 = json.loads(rt1.tool_resolve_pending(
+                    {"id": pid, "decision": "claim"}))
+                r2 = json.loads(rt2.tool_resolve_pending(
+                    {"id": pid, "decision": "claim"}))
+                self.assertEqual(r1["status"], "running")
+                self.assertIn("action", r1)
+                self.assertIn("error", r2)
+                self.assertIn("running", r2["error"])
+                # Winner marks done from running.
+                rd = json.loads(rt1.tool_resolve_pending(
+                    {"id": pid, "decision": "done"}))
+                self.assertEqual(rd["status"], "done")
+            finally:
+                rt1.close()
+                rt2.close()
+
+    def test_status_reports_urgent_monitor_env_passthrough_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(
+                data_dir=Path(tmp),
+                urgent={"enabled": True, "interval_minutes": 15,
+                        "override_quiet_hours": False},
+                adapters={
+                    "email": {
+                        "host": "imap.example.com", "username": "u",
+                        "password_env": "MY_IMAP_PW",
+                    },
+                    "calendar": {
+                        "url": "https://cal.example.com/cal/",
+                        "password_env": "MY_CAL_PW",
+                    },
+                },
+            )
+            rt = PluginRuntime(ctx=None, config=cfg)
+            try:
+                st = json.loads(rt.tool_status({}))
+                self.assertTrue(st["urgent_enabled"])
+                note = st.get("urgent_monitor_note", "")
+                self.assertIn("terminal.env_passthrough", note)
+                self.assertIn("MY_IMAP_PW", note)
+                self.assertIn("MY_CAL_PW", note)
+            finally:
+                rt.close()
+
 
 if __name__ == "__main__":
     unittest.main()
