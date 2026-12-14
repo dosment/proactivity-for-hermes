@@ -53,6 +53,17 @@ each look (what matters, what to prepare, what to leave alone).
   after `held_max_attempts` tries (default 3). A candidate whose
   citations do not resolve to briefed items is rejected outright.
   Nothing source-backed is delivered unverified.
+- **People context.** An optional `## People` section in
+  `PROACTIVITY.md` holds your own one-line notes on who matters
+  ("Colby: my boss, his asks jump the queue"; say it in chat or use
+  `add_person`). Every brief carries it, and adapters supply the
+  identities to match: Slack author names plus resolved `@mentions`,
+  HubSpot record owners (`owner_name`, needs `crm.objects.owners.read`,
+  falls back to the owner id). The judge uses the notes to rank and
+  phrase, never as evidence. At the `low` cap, an item from or about a
+  listed person outranks an otherwise equal item, but never a decision
+  or deadline from a higher tier; notes that say "low priority" give
+  no boost.
 - **Self-steering preferences.** Delivered items carry a short topic,
   and feedback (`handled`, `not_useful`, `useful`, `never`) is counted
   per topic in code. When one topic collects 3+ `not_useful` marks in
@@ -379,7 +390,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-285 tests, all passing. The suite covers dedupe and watermark
+292 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,

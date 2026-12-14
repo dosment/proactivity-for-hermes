@@ -711,6 +711,9 @@ class LookEngine:
                 "less_about": self.preferences.less_about,
                 "auto_tune": self.preferences.auto_tune,
                 "goals": self.preferences.goals,
+                # Context for ranking and phrasing only, never evidence
+                # (issue #58).
+                "people": self.preferences.people,
                 "windows": self.preferences.windows,
                 "level": self.preferences.level,
                 "quiet_hours": self.preferences.quiet_hours,
@@ -1143,8 +1146,22 @@ class LookEngine:
                     return 1
                 return 2
 
+            # Issue #58: within a tier, items from or about a priority
+            # person in People rank first. A person never lifts an item
+            # over a decision or a deadline from another tier.
+            def _person_rank(vc: VerifiedCandidate) -> int:
+                c = vc.candidate
+                text = " ".join([self._block_text(c)] + [
+                    " ".join(str(v) for v in (
+                        i.payload.get("user_name"), i.payload.get("owner_name"),
+                        i.payload.get("from"),
+                        " ".join(i.payload.get("mentions") or [])) if v)
+                    for i in c.evidence])
+                return 0 if self.preferences.person_in(text) else 1
+
             # Python's sort is stable, preserving model order within each tier.
-            ranked = sorted(filtered, key=_priority)
+            ranked = sorted(filtered,
+                            key=lambda vc: (_priority(vc), _person_rank(vc)))
             if len(ranked) > low_cap:
                 overflow = ranked[low_cap:]
                 report.capped_by_level += len(overflow)

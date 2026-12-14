@@ -131,7 +131,8 @@ def register(ctx):
             "proactivity_update_preferences",
             "Update PROACTIVITY.md from conversation. Actions: "
             "add_tell, add_never, remove_never, add_less, remove_less "
-            "(deprioritise a topic without blocking it), add_goal, "
+            "(deprioritise a topic without blocking it), add_person / "
+            "remove_person ('Name: note' on who matters), add_goal, "
             "remove_goal, add_permit, remove_permit, add_window, "
             "remove_window, set_level (off|low|normal|high), more, less, "
             "set_quiet_hours (HH:MM-HH:MM or off), set_auto_tune "
