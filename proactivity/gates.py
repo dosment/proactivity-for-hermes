@@ -40,6 +40,7 @@ CONSEQUENTIAL_CATEGORIES = frozenset({
     "delete",
     "sign_up",
     "irreversible",
+    "add_goal",
 })
 
 # The fixed action category vocabulary, published in SKILL.md. A

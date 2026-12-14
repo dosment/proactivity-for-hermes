@@ -99,6 +99,42 @@ CREATE TABLE IF NOT EXISTS run_log (
     event TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS upcoming_seen (
+    dedupe_key TEXT NOT NULL,
+    occurrence_start REAL NOT NULL,
+    seen_ts REAL NOT NULL,
+    PRIMARY KEY (dedupe_key, occurrence_start)
+);
+CREATE TABLE IF NOT EXISTS permit_history (
+    category TEXT PRIMARY KEY,
+    granted_ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS look_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    report_id TEXT NOT NULL,
+    window TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivered_feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivered_id INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    feedback TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT '',
+    refs_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS handled_items (
+    dedupe_key TEXT PRIMARY KEY,
+    handled_ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS urgent_seen (
+    dedupe_key TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    seen_ts REAL NOT NULL
+);
 """
 
 # Retention for the pruning pass (issue #25): diagnostics and history
@@ -154,6 +190,18 @@ class StateStore:
             self._conn.execute(
                 "DELETE FROM reports WHERE created_ts < ?",
                 (now - REPORT_RETENTION,))
+            self._conn.execute(
+                "DELETE FROM upcoming_seen WHERE seen_ts < ?",
+                (now - SEEN_RETENTION,))
+            self._conn.execute(
+                "DELETE FROM look_history WHERE ts < ?",
+                (now - DELIVERED_RETENTION,))
+            self._conn.execute(
+                "DELETE FROM delivered_feedback WHERE ts < ?",
+                (now - DELIVERED_RETENTION,))
+            self._conn.execute(
+                "DELETE FROM urgent_seen WHERE seen_ts < ?",
+                (now - SEEN_RETENTION,))
             self._conn.commit()
 
     # -- seen items and dedupe -------------------------------------------
@@ -263,6 +311,17 @@ class StateStore:
                 "SELECT * FROM delivered ORDER BY id").fetchall()
             return [dict(r) for r in rows]
 
+    def get_delivered(self, delivered_id: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM delivered WHERE id = ?", (delivered_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            out = dict(row)
+            out["refs"] = json.loads(out.get("refs") or "[]")
+            return out
+
     # -- pending actions --------------------------------------------------
 
     def add_pending(self, category: str, summary: str, action: dict,
@@ -341,6 +400,22 @@ class StateStore:
             self._conn.commit()
             return cur.rowcount == 1
 
+    def delete_pending(self, pending_id: int) -> None:
+        """Remove a pending row (used to roll back newly created decision
+        rows if delivery fails; issues #18 and #38)."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM pending_actions WHERE id = ?", (pending_id,))
+            self._conn.commit()
+
+    def list_pending_since(self, since_ts: float) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pending_actions WHERE created_ts >= ? ORDER BY id",
+                (float(since_ts),),
+            ).fetchall()
+            return [self._pending_row(r) for r in rows]
+
     @staticmethod
     def _pending_row(row: sqlite3.Row) -> dict[str, Any]:
         out = dict(row)
@@ -390,11 +465,13 @@ class StateStore:
     # -- persisted briefs -----------------------------------------------------
 
     def save_brief(self, brief_id: str, window: str, items: list,
-                   watermarks: dict, lookback_ids: list) -> None:
+                   watermarks: dict, lookback_ids: list,
+                   upcoming: Optional[list] = None) -> None:
         payload = {
             "items": items,
             "watermarks": watermarks,
             "lookback_ids": lookback_ids,
+            "upcoming": upcoming or [],
         }
         with self._lock:
             self._conn.execute(
@@ -508,3 +585,150 @@ class StateStore:
             rows = self._conn.execute(
                 "SELECT * FROM run_log ORDER BY id").fetchall()
             return [dict(r) for r in rows]
+
+    # -- upcoming look-ahead dedupe (issue #34) -----------------------------
+
+    def is_upcoming_seen(self, dedupe_key: str,
+                         occurrence_start: float) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM upcoming_seen"
+                " WHERE dedupe_key = ? AND occurrence_start = ?",
+                (dedupe_key, float(occurrence_start)),
+            ).fetchone()
+            return row is not None
+
+    def mark_upcoming_seen(self, dedupe_key: str,
+                           occurrence_start: float) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO upcoming_seen (dedupe_key, occurrence_start,"
+                " seen_ts) VALUES (?, ?, ?)"
+                " ON CONFLICT(dedupe_key, occurrence_start) DO UPDATE SET"
+                " seen_ts = excluded.seen_ts",
+                (dedupe_key, float(occurrence_start), time.time()),
+            )
+            self._conn.commit()
+
+    # -- permit history & look activity log (issue #39) ---------------------
+
+    def record_permit_granted(self, category: str,
+                              ts: Optional[float] = None) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO permit_history (category, granted_ts)"
+                " VALUES (?, ?) ON CONFLICT(category) DO NOTHING",
+                (category, float(ts if ts is not None else time.time())),
+            )
+            self._conn.commit()
+
+    def remove_permit_history(self, category: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM permit_history WHERE category = ?", (category,))
+            self._conn.commit()
+
+    def list_permit_history(self) -> dict[str, float]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT category, granted_ts FROM permit_history"
+                " ORDER BY category").fetchall()
+            return {r["category"]: float(r["granted_ts"]) for r in rows}
+
+    def record_look_history(self, report_id: str, window: str,
+                            payload: dict[str, Any],
+                            ts: Optional[float] = None) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO look_history (ts, report_id, window, payload_json)"
+                " VALUES (?, ?, ?, ?)",
+                (float(ts if ts is not None else time.time()),
+                 report_id, window, json.dumps(payload)),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_look_history(self, since_ts: float = 0.0) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM look_history WHERE ts >= ? ORDER BY ts, id",
+                (float(since_ts),),
+            ).fetchall()
+            out = []
+            for r in rows:
+                entry = dict(r)
+                entry.update(json.loads(entry.pop("payload_json")))
+                out.append(entry)
+            return out
+
+    # -- delivered-item feedback & handled suppression (issue #41) ----------
+
+    def record_feedback(self, delivered_id: int, feedback: str,
+                        topic: str = "", summary: str = "",
+                        kind: str = "",
+                        refs: Optional[list] = None) -> int:
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO delivered_feedback"
+                " (delivered_id, ts, feedback, topic, summary, kind, refs_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (int(delivered_id), now, feedback, topic, summary, kind,
+                 json.dumps(refs or [])),
+            )
+            if feedback == "handled":
+                for ref in refs or []:
+                    if isinstance(ref, dict) and "source" in ref \
+                            and "source_id" in ref:
+                        key = f"{ref['source']}:{ref['source_id']}"
+                        self._conn.execute(
+                            "INSERT INTO handled_items (dedupe_key, handled_ts)"
+                            " VALUES (?, ?)"
+                            " ON CONFLICT(dedupe_key) DO UPDATE SET"
+                            " handled_ts = excluded.handled_ts",
+                            (key, now),
+                        )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def is_handled(self, dedupe_key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM handled_items WHERE dedupe_key = ?",
+                (dedupe_key,),
+            ).fetchone()
+            return row is not None
+
+    def recent_feedback(self, days: float = 30.0,
+                        limit: int = 15) -> list[dict[str, Any]]:
+        cutoff = time.time() - days * 86400.0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT delivered_id, ts, feedback, topic, summary, kind"
+                " FROM delivered_feedback WHERE ts >= ?"
+                " ORDER BY ts DESC, id DESC LIMIT ?",
+                (cutoff, int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # -- urgent lane seen tracking (issue #35) ------------------------------
+
+    def is_urgent_new(self, dedupe_key: str, content_hash: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT content_hash FROM urgent_seen WHERE dedupe_key = ?",
+                (dedupe_key,),
+            ).fetchone()
+            return row is None or row["content_hash"] != content_hash
+
+    def mark_urgent_seen(self, item) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO urgent_seen (dedupe_key, content_hash, seen_ts)"
+                " VALUES (?, ?, ?)"
+                " ON CONFLICT(dedupe_key) DO UPDATE SET"
+                " content_hash = excluded.content_hash,"
+                " seen_ts = excluded.seen_ts",
+                (item.dedupe_key, item.content_hash(), time.time()),
+            )
+            self._conn.commit()
