@@ -176,8 +176,98 @@ class SilentLookbackTests(unittest.TestCase):
                 self.assertIn("[SILENT]", submit["instruction"])
                 self.assertNotIn("proactivity_finalize_report",
                                  submit["instruction"])
+
+                # Issue #73: resolving the silent look-back action queues a
+                # one-time notice surfaced on the next scheduled check-in.
+                act_id = submit["execute_actions"][0]["id"]
+                resolved = json.loads(rt.tool_resolve_pending({
+                    "id": act_id, "decision": "done",
+                }))
+                self.assertEqual(resolved["status"], "done")
+
+                morning_brief = json.loads(
+                    rt.tool_collect_brief({"window": "morning"}))
+                # Executed action notices are surfaced deterministically,
+                # not passed in carry_forwards for the judge to duplicate.
+                self.assertNotIn("carry_forwards", morning_brief)
+                morning = json.loads(rt.tool_submit_candidates({
+                    "window": "morning",
+                    "brief_id": morning_brief["brief_id"],
+                    "delivery_mode": "final_response",
+                    "candidates": [],
+                }))
+                self.assertTrue(morning["should_deliver"])
+                self.assertIn("Remember we chose Vendor B for Q2",
+                              morning["final_response"])
+                self.assertEqual(morning["outreach_items"][0]["type"],
+                                 "executed")
+                self.assertTrue(
+                    morning["outreach_items"][0]["from_conversation"])
+
+                # Once mentioned, the following look stays quiet.
+                afternoon_brief = json.loads(
+                    rt.tool_collect_brief({"window": "afternoon"}))
+                afternoon = json.loads(rt.tool_submit_candidates({
+                    "window": "afternoon",
+                    "brief_id": afternoon_brief["brief_id"],
+                    "delivery_mode": "final_response",
+                    "candidates": [],
+                }))
+                self.assertFalse(afternoon["should_deliver"])
+                self.assertEqual(afternoon["final_response"], "[SILENT]")
             finally:
                 rt.close()
+
+    def test_lookback_code_executor_queues_next_check_in_notice(self):
+        fx = EngineFixture(preferences=Preferences(permits={"save_memory"}))
+        try:
+            fx.state.record_session_end(
+                "sess-exec", ended_ts=_past_ts(3600),
+                context={"platform": "local"})
+            ran = []
+            lb = fx.engine.run_look(
+                "lookback",
+                judge=lambda b: [Candidate(
+                    kind="prepared",
+                    summary="Saved project preference",
+                    session_id="sess-exec",
+                    action={"category": "save_memory",
+                            "description": "Save preference"},
+                )],
+                executor=lambda c: ran.append(c),
+            )
+            self.assertEqual(len(ran), 1)
+            self.assertEqual(lb.final_response, "[SILENT]")
+            self.assertEqual(fx.transport.sent, [])
+
+            morning = fx.engine.run_look("morning")
+            self.assertTrue(morning.should_deliver)
+            self.assertIn("Saved project preference", fx.transport.sent[-1][0])
+            # Consumed after delivery.
+            afternoon = fx.engine.run_look("afternoon")
+            self.assertFalse(afternoon.should_deliver)
+        finally:
+            fx.cleanup()
+
+    def test_unseen_expired_lookback_decision_expires_silently(self):
+        # Issue #73: if a decision parked silently by a look-back passes its
+        # deadline grace window before the user ever saw it, expire it
+        # silently instead of announcing "letting go of an older item".
+        fx = EngineFixture()
+        try:
+            pid = fx.state.add_pending(
+                "send_message", "Confirm expired follow-up",
+                {"category": "send_message", "description": "Send note"},
+                deadline_ts=_past_ts(5 * 86400),
+                awaiting_first_surface=True,
+            )
+            report = fx.engine.run_look("morning")
+            self.assertEqual(report.expired, [pid])
+            self.assertEqual(fx.state.get_pending(pid)["status"], "expired")
+            self.assertFalse(report.should_deliver)
+            self.assertEqual(fx.transport.sent, [])
+        finally:
+            fx.cleanup()
 
     def test_lookback_dry_run_changes_no_state(self):
         fx = EngineFixture(dry_run=True)

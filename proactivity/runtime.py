@@ -529,31 +529,49 @@ class PluginRuntime:
             return None
         return check.detail
 
-    def _parse_deadline(self, raw) -> tuple[bool, Optional[float]]:
-        """Parse a user-supplied deadline into epoch seconds.
+    def _parse_deadline(self, raw) -> tuple[bool, Optional[float], Optional[str]]:
+        """Parse a user-supplied deadline into epoch seconds (issue #72).
 
-        Returns (ok, ts). Empty/'off'/'none'/'clear' clears the deadline
-        (True, None). Accepts ISO dates/datetimes (in local/configured tz)
-        or positive epoch seconds. Returns (False, None) on invalid input.
+        Returns (ok, ts, error). Empty/'off'/'none'/'clear' clears the
+        deadline (True, None, None). Only ISO dates/datetimes (in local/
+        configured tz) are accepted — bare numbers (e.g. '3') and past
+        dates/times are rejected so a typo never expires a pending row.
         """
         if raw is None:
-            return True, None
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-            val = float(raw)
-            return (True, val) if val > 0 else (False, None)
+            return True, None, None
+        if isinstance(raw, (bool, int, float)):
+            return (
+                False, None,
+                "invalid deadline: pass an ISO date/time "
+                "(YYYY-MM-DD or YYYY-MM-DDTHH:MM) or 'off' to clear",
+            )
         text = str(raw).strip()
         if not text or text.lower() in ("off", "none", "clear"):
-            return True, None
+            return True, None, None
         ts = parse_due_timestamp(text, tz=self.config.timezone)
-        if ts is not None:
-            return True, ts
-        try:
-            val = float(text)
-            if val > 0:
-                return True, val
-        except ValueError:
-            pass
-        return False, None
+        if ts is None:
+            return (
+                False, None,
+                "invalid deadline: pass an ISO date/time "
+                "(YYYY-MM-DD or YYYY-MM-DDTHH:MM) or 'off' to clear",
+            )
+        now = time.time()
+        date_only = (len(text) == 10 and text[4] == "-" and text[7] == "-")
+        if date_only:
+            if ts + 86400.0 <= now:
+                return (
+                    False, None,
+                    "deadline is in the past; pass today or a future "
+                    "ISO date/time (YYYY-MM-DD or YYYY-MM-DDTHH:MM) "
+                    "or 'off' to clear",
+                )
+        elif ts < now - 60.0:
+            return (
+                False, None,
+                "deadline is in the past; pass a future ISO date/time "
+                "(YYYY-MM-DD or YYYY-MM-DDTHH:MM) or 'off' to clear",
+            )
+        return True, ts, None
 
     def tool_resolve_pending(self, params: dict) -> str:
         """Record the user's decision on a parked action.
@@ -647,6 +665,17 @@ class PluginRuntime:
                     "error": f"cannot mark action #{pending_id} {decision}: "
                              f"it is {cur_status}, not approved or running",
                     "status": cur_status})
+            if int(entry.get("awaiting_first_surface") or 0) == 1:
+                # Issue #73: a permitted action executed silently during a
+                # background look-back queues a one-time notice for the
+                # next scheduled check-in so it doesn't happen invisibly.
+                self.state.mark_pending_surfaced(pending_id)
+                self.state.add_lookback_note(
+                    session_id="",
+                    kind=("executed" if decision == "done"
+                          else "execution_failed"),
+                    summary=entry["summary"],
+                )
             return _json({"id": pending_id, "status": decision})
         if decision == "set_deadline":
             if status != "pending":
@@ -654,12 +683,9 @@ class PluginRuntime:
                     "error": f"cannot set deadline on action #{pending_id}: "
                              f"it is already {status}",
                     "status": status})
-            ok, deadline_ts = self._parse_deadline(params.get("deadline"))
+            ok, deadline_ts, err = self._parse_deadline(params.get("deadline"))
             if not ok:
-                return _json({
-                    "error": "invalid deadline: pass an ISO date/time "
-                             "(YYYY-MM-DD or YYYY-MM-DDTHH:MM) or 'off' "
-                             "to clear"})
+                return _json({"error": err})
             if not self.state.set_pending_deadline(pending_id, deadline_ts):
                 current = self.state.get_pending(pending_id)
                 cur_status = current["status"] if current else status

@@ -406,7 +406,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-314 tests, all passing. The suite covers dedupe and watermark
+316 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,

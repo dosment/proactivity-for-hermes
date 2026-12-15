@@ -432,6 +432,21 @@ class PendingListTests(unittest.TestCase):
                 }))
                 self.assertIn("error", bad)
 
+                # Issue #72: bare numeric strings, numbers, and past
+                # dates/times are rejected so typos never expire a row.
+                for bad_val in ("3", 3, 1700000000, "2020-01-01",
+                                "2020-01-01T09:00"):
+                    res_bad = json.loads(rt.tool_resolve_pending({
+                        "id": pid,
+                        "decision": "set_deadline",
+                        "deadline": bad_val,
+                    }))
+                    self.assertIn("error", res_bad, f"should reject {bad_val!r}")
+                # Slash command rejects bare numbers too.
+                res_cmd = json.loads(rt.command_proactivity(f"deadline {pid} 3"))
+                self.assertIn("error", res_cmd)
+                self.assertIsNone(rt.state.get_pending(pid)["deadline_ts"])
+
                 # Non-pending row refuses set_deadline.
                 rt.tool_resolve_pending({"id": pid, "decision": "decline"})
                 refused = json.loads(rt.tool_resolve_pending({

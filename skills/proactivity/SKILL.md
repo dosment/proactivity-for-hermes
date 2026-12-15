@@ -262,10 +262,18 @@ call `proactivity_resolve_pending` with `decision: "set_deadline"` and
 `deadline` (pass `"off"` to clear a deadline back to the undated
 cadence) instead of leaving the impression of an ad-hoc ping.
 
-Parked actions appear in `proactivity_list_pending`. When the user
-approves or declines one in conversation, call
-`proactivity_resolve_pending` with its id and the decision. Approval
-re-verifies the action's evidence first: if the underlying fact
+Parked actions appear in `proactivity_list_pending`. Outreach messages
+intentionally omit numeric `#<id>` handles so they read naturally. When
+the user replies to approve, decline, or set a deadline in conversation
+(for example, "yes, go ahead" or "skip that"), call
+`proactivity_list_pending` first and match their reply against the open
+summaries:
+- If only one pending decision clearly matches, call
+  `proactivity_resolve_pending` with its id and the decision.
+- If two or more pending decisions could match an ambiguous reply,
+  **never guess** — ask a brief clarifying question naming the open
+  options before calling `proactivity_resolve_pending`.
+Approval re-verifies the action's evidence first: if the underlying fact
 changed or vanished, the approval is refused and the action stays
 pending; relay the reason to the user rather than working around it.
 On a successful approve the tool returns the action payload: execute

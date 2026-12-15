@@ -625,8 +625,12 @@ class LookEngine:
                                          "silent": True})
                     continue
                 if deadline is not None and now > deadline + PENDING_DEADLINE_GRACE:
+                    # Issue #73: an unseen decision from a silent look-back
+                    # whose grace window already elapsed expires silently so
+                    # the user isn't told "letting go of an older item" they
+                    # never heard about.
                     expiries.append({"entry": entry, "reason": "deadline_passed",
-                                     "silent": False})
+                                     "silent": True})
                     continue
                 reminders.append({
                     "entry": entry,
@@ -864,7 +868,8 @@ class LookEngine:
         elif window != "urgent":
             carry = [
                 n for n in self.state.list_lookback_notes(status="queued")
-                if self.preferences.blocked_by(
+                if n.get("kind") not in ("executed", "execution_failed")
+                and self.preferences.blocked_by(
                     f"{n.get('summary', '')} {n.get('detail', '')}") is None
             ]
             if carry:
@@ -1556,6 +1561,40 @@ class LookEngine:
             report_entries.append(
                 {"type": "static", "text": line, "item": item_dict})
 
+        # Issue #73: mention permitted actions executed silently during a
+        # background look-back once on the next scheduled check-in so they
+        # don't happen invisibly.
+        lookback_action_note_ids: list[int] = []
+        blocked_action_note_ids: list[int] = []
+        if window != "urgent":
+            for note in self.state.list_lookback_notes(status="queued"):
+                kind = note.get("kind")
+                if kind not in ("executed", "execution_failed"):
+                    continue
+                if self.preferences.blocked_by(
+                        f"{note.get('summary', '')} {note.get('detail', '')}"
+                ) is not None:
+                    blocked_action_note_ids.append(int(note["id"]))
+                    continue
+                summary = str(note.get("summary") or "")
+                if kind == "executed":
+                    line = (f"From our earlier chat, I went ahead and took "
+                            f"care of this: {summary}")
+                else:
+                    line = (f"From our earlier chat, I tried to handle this "
+                            f"but it didn't go through: {summary}")
+                item_dict = {
+                    "type": kind,
+                    "summary": summary,
+                    "text": line,
+                    "from_conversation": True,
+                }
+                lines.append(line)
+                outreach_items.append(item_dict)
+                report_entries.append(
+                    {"type": "static", "text": line, "item": item_dict})
+                lookback_action_note_ids.append(int(note["id"]))
+
         # Issue #55: source health lines ride on scheduled looks only.
         # Issue #60: one-time coverage notes follow the same rules.
         health_lines: list[dict] = []
@@ -1780,9 +1819,11 @@ class LookEngine:
             for u_item, occ_start in upcoming_pairs:
                 if u_item.dedupe_key not in capped_keys:
                     self.state.mark_upcoming_seen(u_item.dedupe_key, occ_start)
-            if carry_forwards:
-                self.state.mark_lookback_notes_consumed(
-                    [c["id"] for c in carry_forwards if c.get("id") is not None])
+            consumed_note_ids = [
+                c["id"] for c in carry_forwards if c.get("id") is not None
+            ] + lookback_action_note_ids + blocked_action_note_ids
+            if consumed_note_ids:
+                self.state.mark_lookback_notes_consumed(consumed_note_ids)
             self._apply_held_plan(held_plan)
 
         # Record structured activity log entry (issue #39).
@@ -1839,6 +1880,15 @@ class LookEngine:
                     if not dry:
                         executor(cand)
                         report.executed.append(cand.summary)
+                        # Issue #73: queue a one-time notice so the next
+                        # scheduled check-in mentions the action taken.
+                        self.state.add_lookback_note(
+                            session_id=cand.session_id or "",
+                            kind="executed",
+                            summary=cand.summary,
+                            detail=cand.detail,
+                            topic=cand.topic,
+                        )
                 else:
                     if dry:
                         report.to_execute.append({
@@ -1849,7 +1899,8 @@ class LookEngine:
                             cand.action.get("category", ""))
                         pid = self.state.add_pending(
                             category=category, summary=cand.summary,
-                            action=cand.action, evidence=cand.evidence_refs())
+                            action=cand.action, evidence=cand.evidence_refs(),
+                            awaiting_first_surface=True)
                         self.state.transition_pending_status(
                             pid, "pending", "approved")
                         report.to_execute.append({
