@@ -69,6 +69,7 @@ PENDING_REMIND_AFTER = 24 * 3600.0      # parked at least this long
 PENDING_REMIND_COOLDOWN = 48 * 3600.0   # at most one reminder per 48h
 PENDING_DEADLINE_GRACE = 48 * 3600.0    # expire this long past deadline
 PENDING_TTL = 21 * 86400.0              # expire undated decisions
+PENDING_UNDATED_REMIND_COOLDOWN = 7 * 86400.0  # undated: weekly, not 48h
 PENDING_REVIEW_LIMIT = 25               # evidence fetches per look
 PENDING_MIN_HORIZON_HOURS = 24.0
 
@@ -493,6 +494,45 @@ class LookEngine:
 
     # -- pending decision lifecycle (issue #56) -----------------------------
 
+
+    def _review_undated(self, entry, age, reminders, expiries) -> None:
+        """Lifecycle for a parked decision with no deadline.
+
+        Muse parity (live case, Dec 15 2026): an undated, evidence-free
+        decision used to sit silent and expire at the TTL, even after
+        the user said "I'll decide when it pings me" and the agent
+        replied "leaving it parked". A parked decision the user is
+        expected to decide must actually resurface, and it must never
+        expire unreminded.
+
+        Rules: first reminder once it is PENDING_REMIND_AFTER old, then
+        at most weekly (an unanswered item rests; it is not nagged on
+        the 48h dated cadence). At the TTL it expires only if it has
+        been reminded and that reminder has had the deadline grace to
+        be answered; a never-reminded item is reminded instead of
+        expired, however old it is.
+        """
+        now = time.time()
+        last = entry.get("last_reminded_ts")
+        reminded = int(entry.get("remind_count") or 0) > 0
+        if age >= PENDING_TTL and reminded and last is not None \
+                and now - float(last) >= PENDING_DEADLINE_GRACE:
+            expiries.append({"entry": entry, "reason": "ttl"})
+            return
+        if age < PENDING_REMIND_AFTER:
+            return
+        if last is not None and \
+                now - float(last) < PENDING_UNDATED_REMIND_COOLDOWN \
+                and age < PENDING_TTL:
+            return
+        text = " ".join([
+            entry["summary"],
+            str((entry.get("action") or {}).get("description", "")),
+        ])
+        if self.preferences.blocked_by(text) is not None:
+            return
+        reminders.append({"entry": entry, "deadline": None, "when": None})
+
     def _review_pending(self) -> tuple[list[dict], list[dict]]:
         """Decide which parked decisions to re-surface or expire.
 
@@ -512,15 +552,13 @@ class LookEngine:
         for entry in self.state.list_pending()[:PENDING_REVIEW_LIMIT]:
             age = now - float(entry["created_ts"])
             if not entry.get("evidence"):
-                if age >= PENDING_TTL:
-                    expiries.append({"entry": entry, "reason": "ttl"})
+                self._review_undated(entry, age, reminders, expiries)
                 continue
             check = check_pending_evidence(self.adapters, self.state, entry)
             if check.status == "unavailable":
                 continue
             if check.status == "no_adapter":
-                if age >= PENDING_TTL:
-                    expiries.append({"entry": entry, "reason": "ttl"})
+                self._review_undated(entry, age, reminders, expiries)
                 continue
             if check.status in ("gone", "completed"):
                 expiries.append({"entry": entry, "reason": check.status})
@@ -533,8 +571,7 @@ class LookEngine:
             if deadline is None and entry.get("deadline_ts") is not None:
                 deadline = float(entry["deadline_ts"])
             if deadline is None:
-                if age >= PENDING_TTL:
-                    expiries.append({"entry": entry, "reason": "ttl"})
+                self._review_undated(entry, age, reminders, expiries)
                 continue
             if now > deadline + PENDING_DEADLINE_GRACE:
                 expiries.append({"entry": entry,
@@ -557,6 +594,11 @@ class LookEngine:
     @staticmethod
     def _reminder_line(rem: dict) -> str:
         pid = rem["entry"]["id"]
+        if rem.get("deadline") is None:
+            return (f"Reminder (#{pid}): {rem['entry']['summary']}, still "
+                    f"waiting on your decision; parked with no deadline "
+                    f"set (reply, or /proactivity approve {pid} / "
+                    f"decline {pid})")
         overdue = rem["deadline"] < time.time()
         due = "was due" if overdue else "due"
         return (f"Reminder (#{pid}): {rem['entry']['summary']}, still "
@@ -1129,7 +1171,7 @@ class LookEngine:
                     redelivered.add(int(row["id"]))
         reminders = sorted(
             (r for r in reminders if r["entry"]["id"] not in redelivered),
-            key=lambda r: r["deadline"])
+            key=lambda r: (r["deadline"] is None, r["deadline"] or 0.0))
         low_cap = LOW_LEVEL_CAP
         if self.preferences.level == "low":
             # Soonest deadlines first; when the look has new work, at

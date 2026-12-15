@@ -125,6 +125,9 @@ class PendingLifecycleTests(unittest.TestCase):
         self.assertEqual(self.fx.state.get_pending(pid)["status"], "pending")
 
     def test_evidence_free_decisions_expire_after_ttl(self):
+        # Muse parity: an undated decision past the TTL expires only
+        # after it has actually been reminded and given a grace window
+        # to answer. A never-reminded item is reminded, not expired.
         pid = self.fx.state.add_pending(
             "save_memory", "Remember the gate code",
             {"category": "save_memory", "description": "save it"})
@@ -134,7 +137,39 @@ class PendingLifecycleTests(unittest.TestCase):
             "UPDATE pending_actions SET created_ts = ?",
             (time.time() - 22 * 86400,))
         report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.expired, [])
+        self.assertEqual(report.reminded, [pid])
+        self.fx.state._conn.execute(
+            "UPDATE pending_actions SET last_reminded_ts = ?",
+            (time.time() - 49 * 3600,))
+        report = self.fx.engine.run_look("morning")
         self.assertEqual(report.expired, [pid])
+
+    def test_evidence_free_decision_resurfaces_after_a_day(self):
+        # Live case (Dec 15, 2026): a decision about drafting a note
+        # was parked with no evidence and no deadline; the user said
+        # "I'll decide when it pings me" and it never pinged.
+        pid = self.fx.state.add_pending(
+            "send_message", "Draft a note to a contact",
+            {"category": "send_message", "description": "Draft it"})
+        self.fx.state._conn.execute(
+            "UPDATE pending_actions SET created_ts = ? WHERE id = ?",
+            (time.time() - 30 * 3600, pid))
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.reminded, [pid])
+        self.assertIn("parked with no deadline set", self._sent()[-1])
+        # Weekly cadence for undated items: quiet the next look.
+        report = self.fx.engine.run_look("afternoon")
+        self.assertEqual(report.reminded, [])
+
+    def test_undated_evidence_decision_resurfaces(self):
+        item = Item(source="fake", source_id="e9", timestamp=2000.0,
+                    kind="task", payload={"title": "Call",
+                                          "status": "open"})
+        pid = self._park(item, summary="Confirm the undated call")
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.reminded, [pid])
+        self.assertIn("parked with no deadline set", self._sent()[-1])
 
     def test_dry_run_and_failed_delivery_change_nothing(self):
         fx = EngineFixture(dry_run=True)
