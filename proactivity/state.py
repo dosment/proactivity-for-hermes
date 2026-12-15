@@ -234,6 +234,7 @@ class StateStore:
             ("deadline_user_set", "INTEGER NOT NULL DEFAULT 0"),
             ("expired_reason", "TEXT NOT NULL DEFAULT ''"),
             ("awaiting_first_surface", "INTEGER NOT NULL DEFAULT 0"),
+            ("surfaced_ts", "REAL"),
         ],
     }
 
@@ -524,15 +525,19 @@ class StateStore:
             self._conn.commit()
 
     def mark_pending_surfaced(self, pending_id: int,
-                              deadline_ts: Optional[float] = None) -> None:
+                              deadline_ts: Optional[float] = None,
+                              ts: Optional[float] = None) -> None:
         """A silently parked look-back decision has now been presented to
         the user for the first time on a scheduled look (does not count as
-        a reminder)."""
+        a reminder). Records surfaced_ts so the 24h reminder clock starts
+        when the user actually saw it (issue #76)."""
+        now = float(ts if ts is not None else time.time())
         with self._lock:
             self._conn.execute(
                 "UPDATE pending_actions SET awaiting_first_surface = 0,"
+                " surfaced_ts = COALESCE(surfaced_ts, ?),"
                 " deadline_ts = COALESCE(?, deadline_ts) WHERE id = ?",
-                (deadline_ts, pending_id),
+                (now, deadline_ts, pending_id),
             )
             self._conn.commit()
 

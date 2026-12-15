@@ -944,9 +944,22 @@ class PluginRuntime:
                     f"- [{when}] #{ch['id']} {ch['operation']} "
                     f"{ch['value']!r}, {ch['origin']}, "
                     f"{verbs.get(ch['status'], ch['status'])}{why}")
+        recent_delivered = [
+            {
+                "id": int(r["id"]),
+                "when": datetime.fromtimestamp(float(r["ts"])).strftime(
+                    "%Y-%m-%d %H:%M"),
+                "kind": r["kind"],
+                "summary": r["summary"],
+                "topic": str(r.get("topic") or ""),
+                "source": str(r.get("source") or ""),
+            }
+            for r in reversed(self.state.delivered_since(since_ts)[-50:])
+        ]
         return _json({
             "period": period,
             "looks": timeline,
+            "recent_delivered": recent_delivered,
             "preference_changes": changes,
             "summary_text": "\n".join(lines),
         })

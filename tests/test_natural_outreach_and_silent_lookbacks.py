@@ -362,6 +362,180 @@ class NaturalOutreachFormattingTests(unittest.TestCase):
             self.assertEqual(jobs["proactivity-lookback-sweep"]["deliver"], "local")
             self.assertFalse(jobs["proactivity-lookback-sweep"]["attach_to_session"])
 
+    def test_activity_log_exposes_recent_delivered_ids_for_feedback(self):
+        # Issue #75: conversational feedback needs delivered_id lookup.
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = PluginRuntime(ctx=None, config=Config(data_dir=Path(tmp)))
+            try:
+                rt.state.set_watermark("tasks", 1000.0)
+                rt.adapters["tasks"].upsert_task(
+                    {"id": "t1", "title": "Renew contract", "status": "open"})
+                brief = json.loads(rt.tool_collect_brief({"window": "morning"}))
+                rt.tool_submit_candidates({
+                    "window": "morning",
+                    "brief_id": brief["brief_id"],
+                    "delivery_mode": "final_response",
+                    "candidates": [{
+                        "kind": "information",
+                        "summary": "Contract renewal is open",
+                        "topic": "contract renewals",
+                        "evidence": [{"source": "tasks", "source_id": "t1"}],
+                    }],
+                })
+                log = json.loads(rt.tool_activity_log({"period": "today"}))
+                recent = log["recent_delivered"]
+                self.assertEqual(len(recent), 1)
+                did = recent[0]["id"]
+                self.assertEqual(recent[0]["summary"], "Contract renewal is open")
+                self.assertEqual(recent[0]["topic"], "contract renewals")
+                fb = json.loads(rt.tool_feedback({
+                    "delivered_id": did, "feedback": "handled",
+                }))
+                self.assertTrue(fb["ok"])
+                self.assertEqual(fb["delivered_id"], did)
+            finally:
+                rt.close()
+
+    def test_old_lookback_decision_does_not_double_ping_after_first_surface(self):
+        # Issue #76: a decision parked Friday evening (60h ago) and first
+        # shown Monday morning must not re-remind 3h later Monday afternoon.
+        fx = EngineFixture()
+        try:
+            pid = fx.state.add_pending(
+                "send_message", "Send follow-up note to Alex",
+                {"category": "send_message", "description": "Send note"},
+                awaiting_first_surface=True,
+            )
+            fx.state._conn.execute(
+                "UPDATE pending_actions SET created_ts = ? WHERE id = ?",
+                (_past_ts(60 * 3600), pid),
+            )
+            morning = fx.engine.run_look("morning")
+            self.assertIn(pid, morning.decisions)
+            self.assertEqual(morning.reminded, [])
+            row = fx.state.get_pending(pid)
+            self.assertEqual(row["awaiting_first_surface"], 0)
+            self.assertIsNotNone(row["surfaced_ts"])
+
+            # Next look a few hours later stays silent (24h clock started at surfaced_ts).
+            afternoon = fx.engine.run_look("afternoon")
+            self.assertEqual(afternoon.reminded, [])
+            self.assertFalse(afternoon.should_deliver)
+
+            # Once 25h pass after surfaced_ts, the normal undated reminder fires.
+            fx.state._conn.execute(
+                "UPDATE pending_actions SET surfaced_ts = ? WHERE id = ?",
+                (_past_ts(25 * 3600), pid),
+            )
+            next_day = fx.engine.run_look("morning")
+            self.assertEqual(next_day.reminded, [pid])
+        finally:
+            fx.cleanup()
+
+    def test_silent_lookback_runs_during_quiet_hours(self):
+        # Issue #77: quiet hours defer user-facing outreach, not silent capture.
+        from datetime import datetime
+        prefs = Preferences(quiet_hours="21:00-08:00")
+        fx = EngineFixture(preferences=prefs)
+        try:
+            fx.engine._now_fn = lambda: datetime(2026, 12, 15, 22, 30)
+            fx.state.record_session_end(
+                "sess-night", ended_ts=_past_ts(3600),
+                context={"platform": "local"})
+            lb_brief = fx.engine.collect_brief("lookback")
+            self.assertFalse(lb_brief.get("paused", False))
+            lb_report = fx.engine.submit_candidates("lookback", [{
+                "kind": "information",
+                "summary": "Check deployment logs tomorrow",
+                "session_id": "sess-night",
+            }], brief_id=lb_brief["brief_id"], delivery_mode="final_response")
+            self.assertFalse(lb_report.paused)
+            self.assertEqual(lb_report.final_response, "[SILENT]")
+            self.assertEqual(len(fx.state.list_lookback_notes("queued")), 1)
+            # Scheduled look still respects quiet hours.
+            scheduled = fx.engine.collect_brief("evening")
+            self.assertTrue(scheduled.get("quiet_hours"))
+        finally:
+            fx.cleanup()
+
+    def test_low_cap_preserves_overflowed_carry_forward_notes(self):
+        # Issue #79: overflowed carry-forwards stay queued under level='low'.
+        fx = EngineFixture(preferences=Preferences(level="low"))
+        try:
+            fx.state.set_watermark("fake", 1000.0)
+            fx.adapters["fake"].set_item(make_item("a1", ts=2000.0, title="Deal A"))
+            fx.adapters["fake"].set_item(make_item("a2", ts=2000.0, title="Deal B"))
+            fx.state.add_lookback_note(
+                "sess-cf", "decision", "Check on vendor proposal")
+            brief = fx.engine.collect_brief("morning")
+            self.assertEqual(len(brief["carry_forwards"]), 1)
+            report = fx.engine.submit_candidates("morning", [
+                {
+                    "kind": "decision",
+                    "summary": "Approve Deal A",
+                    "evidence": [{"source": "fake", "source_id": "a1"}],
+                    "action": {"category": "send_message", "description": "Send A"},
+                },
+                {
+                    "kind": "decision",
+                    "summary": "Approve Deal B",
+                    "evidence": [{"source": "fake", "source_id": "a2"}],
+                    "action": {"category": "send_message", "description": "Send B"},
+                },
+                {
+                    "kind": "decision",
+                    "summary": "Check on vendor proposal",
+                    "session_id": "sess-cf",
+                },
+            ], brief_id=brief["brief_id"], delivery_mode="final_response")
+            self.assertEqual(report.capped_by_level, 1)
+            # Overflowed carry-forward stays queued for the next check-in.
+            queued = fx.state.list_lookback_notes("queued")
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(queued[0]["session_id"], "sess-cf")
+        finally:
+            fx.cleanup()
+
+    def test_tool_schemas_align_with_natural_outreach_contract(self):
+        # Issue #78: tool descriptions must not contradict natural outreach.
+        import importlib
+        mod = importlib.import_module("__init__")
+        registered = {}
+
+        class FakeCtx:
+            def register_tool(self, **kw):
+                registered[kw["name"]] = kw["schema"]["description"]
+            def register_hook(self, *a, **kw):
+                pass
+            def register_command(self, *a, **kw):
+                pass
+            def register_skill(self, *a, **kw):
+                pass
+            def on_unload(self, fn):
+                self._unload = fn
+            def dispatch_tool(self, *a, **kw):
+                raise RuntimeError("unused")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import os
+            old = os.environ.get("PROACTIVITY_DATA_DIR")
+            os.environ["PROACTIVITY_DATA_DIR"] = tmp
+            ctx = FakeCtx()
+            try:
+                mod.register(ctx)
+                self.assertNotIn("verbatim",
+                                 registered["proactivity_finalize_report"].lower())
+                self.assertNotIn("Tuned:", registered["proactivity_undo_tune"])
+                self.assertIn("recent_delivered",
+                              registered["proactivity_activity_log"])
+            finally:
+                if hasattr(ctx, "_unload"):
+                    ctx._unload()
+                if old is None:
+                    os.environ.pop("PROACTIVITY_DATA_DIR", None)
+                else:
+                    os.environ["PROACTIVITY_DATA_DIR"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

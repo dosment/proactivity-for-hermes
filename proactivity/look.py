@@ -320,6 +320,10 @@ class LookEngine:
                            f"window={window}")
 
     def _is_quiet_for(self, window: str) -> bool:
+        if window == "lookback":
+            # Issue #77: look-backs are silent background capture only and
+            # never notify the user, so quiet hours do not defer them.
+            return False
         if window == "urgent" and self.urgent_overrides_quiet_hours:
             return False
         return self.preferences.is_quiet(self._now_fn())
@@ -579,7 +583,9 @@ class LookEngine:
         expiries: list[dict] = []
         tz = self._display_tz()
         for entry in self.state.list_pending()[:PENDING_REVIEW_LIMIT]:
-            age = now - float(entry["created_ts"])
+            # Issue #76: for silently parked look-back decisions, start the
+            # reminder/TTL clock from when the user first saw it.
+            age = now - float(entry.get("surfaced_ts") or entry["created_ts"])
             user_deadline = (
                 float(entry["deadline_ts"])
                 if entry.get("deadline_user_set")
@@ -1222,6 +1228,7 @@ class LookEngine:
         # leaves capped candidates' evidence unseen so nothing is lost).
         surviving = passed_now + held_passed
         capped_items: list[Item] = []
+        capped_sessions: set[str] = set()
 
         # Issue #54: lapse expired auto-tunes first, so an entry past its
         # 60 days no longer suppresses anything on this look.
@@ -1322,6 +1329,8 @@ class LookEngine:
                 report.capped_by_level += len(overflow)
                 for vc in overflow:
                     capped_items.extend(vc.candidate.evidence)
+                    if not vc.candidate.evidence and vc.candidate.session_id:
+                        capped_sessions.add(vc.candidate.session_id)
                 ranked = ranked[:low_cap]
             surviving = ranked
 
@@ -1819,8 +1828,16 @@ class LookEngine:
             for u_item, occ_start in upcoming_pairs:
                 if u_item.dedupe_key not in capped_keys:
                     self.state.mark_upcoming_seen(u_item.dedupe_key, occ_start)
+            delivered_sessions = {
+                v.candidate.session_id
+                for v in verdicts
+                if v.candidate.session_id
+            }
+            capped_only_sessions = capped_sessions - delivered_sessions
             consumed_note_ids = [
-                c["id"] for c in carry_forwards if c.get("id") is not None
+                c["id"] for c in carry_forwards
+                if c.get("id") is not None
+                and c.get("session_id") not in capped_only_sessions
             ] + lookback_action_note_ids + blocked_action_note_ids
             if consumed_note_ids:
                 self.state.mark_lookback_notes_consumed(consumed_note_ids)

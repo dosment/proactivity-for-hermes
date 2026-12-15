@@ -99,10 +99,10 @@ def register(ctx):
             ["window", "candidates"], wrap(runtime.tool_submit_candidates)),
         _tool(
             "proactivity_finalize_report",
-            "Build the truthful final_response for a scheduled look "
-            "after running its execute_actions and calling "
-            "proactivity_resolve_pending (done or failed) for each id. "
-            "Returns the final_response text to return verbatim.",
+            "Rebuild the truthful outreach_items and plain-prose "
+            "final_response for a scheduled look after running its "
+            "execute_actions and calling proactivity_resolve_pending "
+            "(done or failed) for each id.",
             {"report_id": {"type": "string"}},
             ["report_id"], wrap(runtime.tool_finalize_report)),
         _tool(
@@ -149,7 +149,9 @@ def register(ctx):
             "proactivity_activity_log",
             "Return a plain-language timeline of what proactivity did "
             "and why (delivered items, permitted actions, decisions, "
-            "dropped/held/blocked counts) for 'today' or 'week'.",
+            "dropped/held/blocked counts) plus recent_delivered rows "
+            "with their delivered_id values (for proactivity_feedback) "
+            "for 'today' or 'week'.",
             {"period": {"type": "string", "enum": ["today", "week"]}},
             [], wrap(runtime.tool_activity_log)),
         _tool(
@@ -170,9 +172,9 @@ def register(ctx):
             "proactivity_undo_tune",
             "Reverse a preference change proactivity made from feedback "
             "patterns (or one the user approved). Call it when the user "
-            "says 'undo' after a 'Tuned:' line. Without an id, undoes "
-            "the most recent active change; it is not proposed again "
-            "for 30 days.",
+            "says 'undo' right after a tuning notice. Without an id, "
+            "undoes the most recent active change; it is not proposed "
+            "again for 30 days.",
             {"id": {"type": "integer"}},
             [], wrap(runtime.tool_undo_tune)),
         _tool(
