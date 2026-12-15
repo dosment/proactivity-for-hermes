@@ -23,18 +23,53 @@ prepared, and leave the rest alone.
    against its source before delivering and applies the permissions
    gate to any action. In a scheduled (cron) look, pass
    `delivery_mode` as `final_response`:
-   - If the report has `execute_actions`, run each one with your own
-     tools, call `proactivity_resolve_pending` with decision `done` (or
-     `failed` if execution fails) for each id, and then call
-     `proactivity_finalize_report` with the report's `report_id`. Make
-     your final response exactly the finalized report's `final_response`
-     field, verbatim.
-   - Otherwise, make your final response exactly the submit report's
-     `final_response` field, verbatim (`[SILENT]` means send nothing).
+   - For `window == "lookback"`: look-backs are silent background
+     capture. If the report has `execute_actions`, run each quietly and
+     call `proactivity_resolve_pending` with `done` (or `failed`), then
+     always respond `[SILENT]` verbatim.
+   - For scheduled or urgent looks with `execute_actions`: run each
+     action with your own tools, call `proactivity_resolve_pending`
+     with decision `done` (or `failed` if execution fails) for each id,
+     and then call `proactivity_finalize_report` with the report's
+     `report_id`.
+   - If `should_deliver` is `false` (or `final_response` is `[SILENT]`),
+     respond `[SILENT]` verbatim and stop.
+   - Otherwise, compose a **short, natural message directly to the user
+     in your own voice** covering ONLY the approved `outreach_items`
+     (see **Writing the outreach message** below).
    In a live conversation the plugin delivers directly; do not repeat
    the message yourself.
 4. If the brief has no items, or nothing survives your judgment, submit
-   an empty candidate list. Silence is a valid outcome.
+   an empty candidate list. Silence is a valid outcome. Never submit
+   "all clear", "no failures", or adapter health-check filler.
+
+## Writing the outreach message
+
+When `should_deliver` is `true` in a scheduled or urgent look, write
+like a sharp, helpful personal assistant reaching out in a direct
+message — **never** like an automated log or system report:
+
+- **Natural conversation only:** No headers (`Proactivity morning look:`),
+  no numbered lists, no bullet-point dumps, no ID tags (`#1`, `Decision
+  needed:`), no `(unverified)` labels, and no slash-command footers
+  (`/proactivity approve ...`).
+- **Short and direct:** Open immediately with what matters (skip
+  generic pleasantries like "Hope you're having a great day"). Use 1 to
+  3 brief, natural paragraphs that someone would actually want to read
+  and reply to.
+- **Strictly gated:** Cover ONLY what is in `outreach_items`. Never
+  mention dropped, rejected, held, or blocked items, and never claim an
+  action succeeded unless `finalize_report` confirms `type: "executed"`.
+- **Natural attribution & next steps:**
+  - If an item has `from_conversation: true`, mention it casually in
+    passing ("From our chat earlier, ...") rather than presenting it as
+    a freshly checked fact.
+  - Clearly distinguish what you already handled (`executed`) from what
+    needs the user's go-ahead (`decision` / `reminder`), and end
+    decisions with a low-friction question ("Want me to draft that?",
+    "Good to go ahead?") so they can just reply naturally.
+  - If an item carries prepared work (`artifact_preview` / `artifact_path`),
+    include the draft naturally inline and mention where it's saved.
 
 ## The report talks back
 
@@ -107,25 +142,37 @@ The submit report is not just a receipt:
 - Respect `level` (`low`, `normal`, `high`), `quiet_hours`, and
   `windows` notes in the brief (`low` caps candidates and drops pure
   info without an action or deadline in code).
+- **Carry-forwards (`brief["carry_forwards"]`):** On scheduled looks,
+  the brief may include open loops captured silently from recent
+  conversations by the background look-back. Weigh them alongside fresh
+  source items: if new source activity already resolved one (or it is
+  no longer worth mentioning), skip it. If it still matters, include it
+  by citing corroborating source `evidence` when available, or its
+  `session_id` otherwise.
 - Prefer one strong candidate over three weak ones. No filler, no
   restating what the user already knows, no summaries of unchanged
-  state.
+  state, and never submit "all clear" or "adapters are ok" status checks.
 - Prepare work up to the point of a decision: draft the reply, assemble
   the numbers, stage the change. Do not cross into execution for
   anything consequential; propose it as an action instead.
 
 ## Look-backs
 
-A look-back brief lists finished conversations by `session_id`. They
-are not source items: read each conversation with `session_search`
-(pass the session id) before judging it, and review it for
-carry-forwards: open loops, promises either side made, decisions left
-hanging, and things worth watching. Most conversations produce none.
+A look-back runs **silently in the background** — it never sends a
+message to the user. Its brief lists finished conversations by
+`session_id`, along with `pending_decisions` (decisions already parked).
+Read each conversation with `session_search` (pass the session id)
+before judging it, and review it for genuine carry-forwards: open loops,
+promises either side made, decisions left hanging, and things worth
+watching. Most conversations produce none.
+
+Check `brief["pending_decisions"]` first: never duplicate an already
+parked decision or create a meta-decision about one.
 
 If the user expressed a new goal ("I want to run a 10K in May"),
 propose it ONLY as a `decision` candidate ("Track this as a goal?")
 with `action: {"category": "add_goal", "description": "Track goal: ..."}`
-so it parks for approval and never lands silently.
+so it parks silently for approval and surfaces on the next scheduled look.
 
 If the conversation surfaced a durable fact, decision, or preference
 worth remembering across future looks (not a goal, e.g. "We chose
@@ -138,10 +185,11 @@ approval by default (and may be opted into automatic execution via
 using Hermes's built-in `memory` tool and mark the action `done`.
 
 Look-back candidates cite the conversation in the `session_id` field
-and carry no `evidence`. They are delivered labelled
-`From our conversation (unverified):`. They are not source-verified, so
-phrase them as what the conversation said, never as freshly checked
-facts.
+and carry no `evidence`. Non-action carry-forwards are queued quietly
+for the next scheduled look (where they are weighed against fresh source
+items), and parked decisions are brought up naturally on the next
+scheduled look rather than pinging immediately after every thread.
+Always finish a look-back session with `[SILENT]`.
 
 ## In-turn proactivity
 

@@ -86,7 +86,7 @@ class SourceHealthLookTests(unittest.TestCase):
 
     def _notices(self):
         return [t for t, _r in self.fx.transport.sent
-                if "Source health" in t]
+                if "has been unreachable" in t]
 
     def test_one_notice_after_three_failed_looks(self):
         self._break_hubspot()
@@ -228,7 +228,7 @@ class HeldDuringOutageTests(unittest.TestCase):
             self.assertEqual(len(fx.state.list_held()), 1)
             # The notice mentions the waiting item.
             notices = [t for t, _r in fx.transport.sent
-                       if "Source health" in t]
+                       if "has been unreachable" in t]
             self.assertTrue(notices)
             self.assertIn("1 held item is waiting", notices[0])
             # Past the hard age cap the row expires even while down.

@@ -388,21 +388,48 @@ class PluginRuntime:
             brief_id=params.get("brief_id"),
             delivery_mode=delivery_mode)
         payload = report.to_dict()
-        if payload["execute_actions"]:
+        if window == "lookback":
+            if payload["execute_actions"]:
+                payload["instruction"] = (
+                    "Run each action in execute_actions quietly with your "
+                    "own tools now, call proactivity_resolve_pending with "
+                    "decision \"done\" (or \"failed\" if it fails) for "
+                    "each id, and then respond [SILENT]. Look-backs capture "
+                    "in the background and never message the user directly.")
+            else:
+                payload["instruction"] = (
+                    "Captured silently in the background for your next "
+                    "scheduled look. Respond [SILENT] and nothing else.")
+        elif payload["execute_actions"]:
             if delivery_mode == "final_response":
                 payload["instruction"] = (
                     "Run each action in execute_actions with your own "
                     "tools now, call proactivity_resolve_pending with "
                     "decision \"done\" (or \"failed\" if it fails) for "
                     "each id, and then call proactivity_finalize_report "
-                    f"with report_id \"{report.report_id}\" to obtain "
-                    "the final_response text to return verbatim.")
+                    f"with report_id \"{report.report_id}\". After that, "
+                    "write a short, natural message directly to the user "
+                    "in your own voice covering ONLY the finalized "
+                    "outreach_items (no headings, no bullets/numbers, no "
+                    "IDs or slash commands; respond [SILENT] if "
+                    "should_deliver is false).")
             else:
                 payload["instruction"] = (
                     "Run each action in execute_actions with your own "
                     "tools now, then call proactivity_resolve_pending "
                     "with decision \"done\" (or \"failed\" if it fails) "
                     "for each id. Only then is the action actually done.")
+        elif delivery_mode == "final_response":
+            if payload.get("should_deliver"):
+                payload["instruction"] = (
+                    "Write a short, natural message directly to the user "
+                    "in your own voice covering ONLY outreach_items — like "
+                    "a helpful assistant DMing them. No headings, no "
+                    "numbered or bulleted lists, no ID tags, and no "
+                    "slash-command footers.")
+            else:
+                payload["instruction"] = (
+                    "Nothing to surface. Respond [SILENT] verbatim.")
         return _json(payload)
 
     def tool_finalize_report(self, params: dict) -> str:
@@ -813,6 +840,7 @@ class PluginRuntime:
                 "when": when,
                 "window": entry["window"],
                 "delivered": entry.get("delivered", []),
+                "captured": entry.get("captured", []),
                 "actions": exec_items,
                 "decisions": dec_items,
                 "dropped": int(entry.get("dropped", 0)),
@@ -831,6 +859,9 @@ class PluginRuntime:
             if item["delivered"]:
                 parts.append(
                     "delivered: " + "; ".join(item["delivered"]))
+            if item["captured"]:
+                parts.append(
+                    "captured silently: " + "; ".join(item["captured"]))
             if exec_items:
                 parts.append("permitted actions: " + "; ".join(
                     f"{a['summary']} ({a['status']})" for a in exec_items))

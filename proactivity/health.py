@@ -153,9 +153,9 @@ def notice_line(source: str, row: dict[str, Any], held_count: int = 0,
     since = row.get("first_fail_ts")
     label = _CLASS_LABELS.get(str(row.get("last_error_class") or "other"),
                               "error")
-    line = (f"Source health: {display_name(source)} has been unreachable "
-            f"since {_when(float(since), tz)} ({label}). Proactivity is "
-            "running without it.")
+    line = (f"{display_name(source)} has been unreachable "
+            f"since {_when(float(since), tz)} ({label}), so I'm "
+            "running without it for now.")
     if held_count:
         noun = "item is" if held_count == 1 else "items are"
         line += (f" {held_count} held {noun} waiting for it and will be "
@@ -166,6 +166,6 @@ def notice_line(source: str, row: dict[str, Any], held_count: int = 0,
 def recovery_line(source: str, row: dict[str, Any], tz=None) -> str:
     since = row.get("notified_outage_start_ts")
     if since is None:
-        return f"Source health: {display_name(source)} is reachable again."
-    return (f"Source health: {display_name(source)} is reachable again "
+        return f"{display_name(source)} is reachable again."
+    return (f"{display_name(source)} is reachable again "
             f"(it was down since {_when(float(since), tz)}).")

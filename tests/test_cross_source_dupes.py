@@ -134,7 +134,7 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(len(report.merged), 1)
         self.assertEqual(report.merged[0]["kept"],
                          "Portal access form for Northwind West is due today")
-        self.assertEqual(len(self.fx.transport.sent[-1][0].splitlines()), 2)
+        self.assertEqual(len(self.fx.transport.sent[-1][0].splitlines()), 1)
 
     def test_different_summaries_are_not_merged(self):
         judge = twin_judge(summaries=(

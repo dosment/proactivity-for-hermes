@@ -177,6 +177,17 @@ CREATE TABLE IF NOT EXISTS slack_active_threads (
     last_activity_ts REAL NOT NULL,
     PRIMARY KEY (channel_id, thread_ts)
 );
+CREATE TABLE IF NOT EXISTS lookback_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_ts REAL NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'information',
+    summary TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    topic TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'queued',
+    consumed_ts REAL
+);
 """
 
 # Retention for the pruning pass (issue #25): diagnostics and history
@@ -222,6 +233,7 @@ class StateStore:
             ("deadline_ts", "REAL"),
             ("deadline_user_set", "INTEGER NOT NULL DEFAULT 0"),
             ("expired_reason", "TEXT NOT NULL DEFAULT ''"),
+            ("awaiting_first_surface", "INTEGER NOT NULL DEFAULT 0"),
         ],
     }
 
@@ -256,6 +268,10 @@ class StateStore:
             self._conn.execute(
                 "DELETE FROM lookbacks WHERE status = 'done'"
                 " AND ended_ts < ?",
+                (now - LOOKBACK_DONE_RETENTION,))
+            self._conn.execute(
+                "DELETE FROM lookback_notes WHERE status = 'consumed'"
+                " AND COALESCE(consumed_ts, created_ts) < ?",
                 (now - LOOKBACK_DONE_RETENTION,))
             self._conn.execute(
                 "DELETE FROM briefs WHERE created_ts < ?",
@@ -411,16 +427,18 @@ class StateStore:
 
     def add_pending(self, category: str, summary: str, action: dict,
                     evidence: Optional[list] = None,
-                    deadline_ts: Optional[float] = None) -> int:
+                    deadline_ts: Optional[float] = None,
+                    awaiting_first_surface: bool = False) -> int:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO pending_actions"
                 " (created_ts, category, summary, action_json, evidence_json,"
-                "  deadline_ts)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
+                "  deadline_ts, awaiting_first_surface)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (time.time(), category, summary,
                  json.dumps(action), json.dumps(evidence or []),
-                 None if deadline_ts is None else float(deadline_ts)),
+                 None if deadline_ts is None else float(deadline_ts),
+                 1 if awaiting_first_surface else 0),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -499,8 +517,22 @@ class StateStore:
             self._conn.execute(
                 "UPDATE pending_actions SET last_reminded_ts = ?,"
                 " remind_count = remind_count + 1,"
+                " awaiting_first_surface = 0,"
                 " deadline_ts = COALESCE(?, deadline_ts) WHERE id = ?",
                 (now, deadline_ts, pending_id),
+            )
+            self._conn.commit()
+
+    def mark_pending_surfaced(self, pending_id: int,
+                              deadline_ts: Optional[float] = None) -> None:
+        """A silently parked look-back decision has now been presented to
+        the user for the first time on a scheduled look (does not count as
+        a reminder)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE pending_actions SET awaiting_first_surface = 0,"
+                " deadline_ts = COALESCE(?, deadline_ts) WHERE id = ?",
+                (deadline_ts, pending_id),
             )
             self._conn.commit()
 
@@ -609,12 +641,14 @@ class StateStore:
 
     def save_brief(self, brief_id: str, window: str, items: list,
                    watermarks: dict, lookback_ids: list,
-                   upcoming: Optional[list] = None) -> None:
+                   upcoming: Optional[list] = None,
+                   carry_forwards: Optional[list] = None) -> None:
         payload = {
             "items": items,
             "watermarks": watermarks,
             "lookback_ids": lookback_ids,
             "upcoming": upcoming or [],
+            "carry_forwards": carry_forwards or [],
         }
         with self._lock:
             self._conn.execute(
@@ -709,6 +743,55 @@ class StateStore:
             self._conn.execute(
                 "UPDATE lookbacks SET status = 'done' WHERE session_id = ?",
                 (session_id,),
+            )
+            self._conn.commit()
+
+    # -- silent look-back carry-forwards ------------------------------------
+
+    def add_lookback_note(self, session_id: str, kind: str, summary: str,
+                          detail: str = "", topic: str = "") -> int:
+        """Store a carry-forward captured silently during a look-back so
+        the next scheduled look can review and fold it in. Deduplicates
+        against already-queued notes with the same summary."""
+        norm = " ".join(str(summary or "").lower().split())
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, summary FROM lookback_notes"
+                " WHERE status = 'queued' ORDER BY id",
+            ).fetchall()
+            for r in rows:
+                if " ".join(str(r["summary"] or "").lower().split()) == norm:
+                    return int(r["id"])
+            cur = self._conn.execute(
+                "INSERT INTO lookback_notes"
+                " (created_ts, session_id, kind, summary, detail, topic,"
+                "  status) VALUES (?, ?, ?, ?, ?, ?, 'queued')",
+                (time.time(), str(session_id or ""), str(kind or "information"),
+                 str(summary), str(detail or ""), str(topic or "")),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_lookback_notes(self, status: str = "queued") -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM lookback_notes WHERE status = ? ORDER BY id",
+                (status,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_lookback_notes_consumed(self, note_ids: list[int]) -> None:
+        ids = [int(i) for i in note_ids if i is not None]
+        if not ids:
+            return
+        now = time.time()
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            self._conn.execute(
+                f"UPDATE lookback_notes SET status = 'consumed',"
+                f" consumed_ts = ? WHERE id IN ({placeholders})"
+                f" AND status = 'queued'",
+                [now, *ids],
             )
             self._conn.commit()
 

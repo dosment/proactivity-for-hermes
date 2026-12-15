@@ -31,20 +31,27 @@ each look (what matters, what to prepare, what to leave alone).
   per-item feedback (`handled`, `not_useful`, `never`), `#<id>`
   decision handles, and a plain-language activity log
   (`/proactivity log [today|week]`, `/proactivity permits`).
-- **Quiet look-back & memory carry-over.** When a session ends, a
-  delayed pass (default 30 minutes later) reviews the conversation for
-  carry-forwards: open loops, promises, things worth watching, and
-  explicitly stated facts/preferences worth saving (`save_memory`,
-  which parks for approval by default and can be opted into via
-  `/proactivity permit save_memory`). Look-back candidates cite the
-  conversation they came from; they are notes about what was said, are
-  the one kind of candidate that is not source-verified (a conversation
-  is not a source that can be re-polled), and are explicitly labelled
-  `From our conversation (unverified):` in delivered messages. A
-  lightweight cron monitor script in `<HERMES_HOME>/scripts/` skips
-  idle 15-minute sweep ticks without waking an LLM session. The bundled
-  skill also guides quiet **in-turn proactivity** during normal chat
-  under the same permissions rules.
+- **Quiet background look-back & memory carry-over.** When a session
+  ends, a delayed background pass (default 30 minutes later) silently
+  reviews the conversation for carry-forwards: open loops, promises,
+  things worth watching, and explicitly stated facts/preferences worth
+  saving (`save_memory`, which parks for approval by default and can be
+  opted into via `/proactivity permit save_memory`). Look-backs never
+  message you directly or hijack chat threads (`deliver: "local"`,
+  always `[SILENT]`): permitted actions run quietly in the background,
+  parked decisions wait for your next scheduled look, and open-loop
+  notes are queued into the next scheduled look's brief so they can be
+  weighed against fresh source activity. A lightweight cron monitor
+  script in `<HERMES_HOME>/scripts/` skips idle 15-minute sweep ticks
+  without waking an LLM session. The bundled skill also guides quiet
+  **in-turn proactivity** during normal chat under the same permissions
+  rules.
+- **Natural conversational outreach.** Scheduled looks keep all gates
+  deterministic in code (verification, dedupe, never-list, volume caps,
+  permissions, truthful post-execution status) and then compose a short,
+  natural message in the agent's own voice covering only the approved
+  items — no log headers, bullet dumps, ID tags, or slash-command
+  footers. A look that finds nothing stays `[SILENT]`.
 - **Check against now.** Every source-backed candidate is re-verified
   against its source at delivery time. Changed facts are rebuilt once
   (in a scheduled look, the session resubmits them once from the fresh
@@ -220,13 +227,15 @@ directory to override defaults:
 
 - `delivery_route`: `chat` (the cron job's default target: Hermes'
   home-channel fallback when the job has no origin chat, local output
-  files on CLI), `channel` (the named gateway channel in
-  `delivery_channel`, set as the cron job's deliver target, for
-  example `telegram` or `discord:#channel`), or `both` (the job's
-  deliver target is `origin,<channel>`; Hermes accepts comma-combined
-  targets). In a live conversation the plugin delivers to the chat
-  itself, since `ctx.post_message` cannot target a channel; channel
-  routing applies to scheduled looks.
+  files on CLI), `channel` (any Hermes deliver target in
+  `delivery_channel`, for example `slack:<dm_or_channel_id>`, `telegram`,
+  `discord:#channel`, or `inbox` for Hermes Desktop's Inbox), or `both`
+  (the job's deliver target is `origin,<channel>`; Hermes accepts
+  comma-combined targets). Delivery routing applies to scheduled looks
+  and the urgent lane; the background look-back sweep always runs
+  silently (`deliver: "local"`). In a live conversation the plugin
+  delivers to the chat itself, since `ctx.post_message` cannot target a
+  channel.
 - **Weekday-only looks (`look_times` day rules):** a look time can be
   `"HH:MM"` (every day) or `{"time": "HH:MM", "days": ...}` where
   `days` is `"weekdays"`, `"weekends"`, or a list such as
@@ -397,7 +406,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-306 tests, all passing. The suite covers dedupe and watermark
+314 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,

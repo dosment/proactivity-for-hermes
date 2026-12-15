@@ -263,6 +263,7 @@ class VerificationGate:
         context = context or {}
         window = context.get("window")
         lookback_ids = context.get("lookback_ids") or set()
+        carry_forward_sessions = context.get("carry_forward_sessions") or set()
         outcome = GateOutcome()
         for candidate in candidates:
             if candidate.unresolved_evidence:
@@ -271,6 +272,11 @@ class VerificationGate:
             if not candidate.evidence:
                 if window == "lookback" and candidate.session_id \
                         and candidate.session_id in lookback_ids:
+                    outcome.passed.append(
+                        VerifiedCandidate(candidate, verified=False))
+                elif window not in ("lookback", "urgent") \
+                        and candidate.session_id \
+                        and candidate.session_id in carry_forward_sessions:
                     outcome.passed.append(
                         VerifiedCandidate(candidate, verified=False))
                 else:

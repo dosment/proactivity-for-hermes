@@ -121,7 +121,9 @@ class LookEngineTests(unittest.TestCase):
         pending = self.fx.state.list_pending()
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["category"], "send_message")
-        self.assertIn("Decision needed", self.fx.transport.sent[0][0])
+        self.assertIn("Email the landlord?", self.fx.transport.sent[0][0])
+        self.assertNotIn("Decision needed", self.fx.transport.sent[0][0])
+        self.assertEqual(report.outreach_items[0]["type"], "decision")
 
     def test_dry_run_reports_without_delivering(self):
         fx = EngineFixture(dry_run=True)
