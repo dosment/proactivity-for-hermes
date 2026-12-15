@@ -496,6 +496,63 @@ class NaturalOutreachFormattingTests(unittest.TestCase):
         finally:
             fx.cleanup()
 
+    def test_low_cap_preserves_second_overflowed_note_from_same_session(self):
+        # PR #80 nit 2: if one note from a session is delivered and a second
+        # note from the same session overflows low_cap, keep the second queued.
+        fx = EngineFixture(preferences=Preferences(level="low"))
+        try:
+            fx.state.set_watermark("fake", 1000.0)
+            fx.adapters["fake"].set_item(make_item("a1", ts=2000.0, title="Deal A"))
+            fx.state.add_lookback_note("sess-shared", "decision", "First open loop")
+            fx.state.add_lookback_note("sess-shared", "decision", "Second open loop")
+            brief = fx.engine.collect_brief("morning")
+            self.assertEqual(len(brief["carry_forwards"]), 2)
+            report = fx.engine.submit_candidates("morning", [
+                {
+                    "kind": "decision",
+                    "summary": "Approve Deal A",
+                    "evidence": [{"source": "fake", "source_id": "a1"}],
+                    "action": {"category": "send_message", "description": "Send A"},
+                },
+                {
+                    "kind": "decision",
+                    "summary": "First open loop",
+                    "session_id": "sess-shared",
+                },
+                {
+                    "kind": "decision",
+                    "summary": "Second open loop",
+                    "session_id": "sess-shared",
+                },
+            ], brief_id=brief["brief_id"], delivery_mode="final_response")
+            self.assertEqual(report.capped_by_level, 1)
+            queued = fx.state.list_lookback_notes("queued")
+            self.assertEqual([n["summary"] for n in queued], ["Second open loop"])
+        finally:
+            fx.cleanup()
+
+    def test_activity_log_timestamps_use_configured_timezone(self):
+        # PR #80 nit 1: activity log / recent_delivered timestamps honor
+        # config.timezone rather than the host server's clock.
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = PluginRuntime(
+                ctx=None,
+                config=Config(data_dir=Path(tmp), timezone="Pacific/Auckland"),
+            )
+            try:
+                did = rt.state.record_delivered(
+                    "information", "Timezone check", "cron_final_response", [])
+                row = rt.state.get_delivered(did)
+                expected = datetime.fromtimestamp(
+                    float(row["ts"]), tz=ZoneInfo("Pacific/Auckland")
+                ).strftime("%Y-%m-%d %H:%M")
+                log = json.loads(rt.tool_activity_log({"period": "week"}))
+                self.assertEqual(log["recent_delivered"][0]["when"], expected)
+            finally:
+                rt.close()
+
     def test_tool_schemas_align_with_natural_outreach_contract(self):
         # Issue #78: tool descriptions must not contradict natural outreach.
         import importlib

@@ -830,8 +830,9 @@ class PluginRuntime:
         if period not in ("today", "week"):
             return _json({"error": "period must be 'today' or 'week'"})
         now = time.time()
+        tz = self.config.resolve_timezone()
         if period == "today":
-            start_dt = datetime.now().replace(
+            start_dt = datetime.now(tz=tz).replace(
                 hour=0, minute=0, second=0, microsecond=0)
             since_ts = start_dt.timestamp()
         else:
@@ -841,7 +842,7 @@ class PluginRuntime:
         timeline = []
         lines = [f"Proactivity activity ({period}):"]
         for entry in looks:
-            when = datetime.fromtimestamp(entry["ts"]).strftime(
+            when = datetime.fromtimestamp(entry["ts"], tz=tz).strftime(
                 "%Y-%m-%d %H:%M")
             exec_items = []
             for pid in entry.get("execute_action_ids", []):
@@ -938,7 +939,8 @@ class PluginRuntime:
                      "declined": "declined"}
             for ch in changes:
                 when = datetime.fromtimestamp(
-                    ch["updated_ts"] or ch["ts"]).strftime("%Y-%m-%d %H:%M")
+                    ch["updated_ts"] or ch["ts"], tz=tz).strftime(
+                    "%Y-%m-%d %H:%M")
                 why = f" ({ch['signal']})" if ch["signal"] else ""
                 lines.append(
                     f"- [{when}] #{ch['id']} {ch['operation']} "
@@ -947,8 +949,8 @@ class PluginRuntime:
         recent_delivered = [
             {
                 "id": int(r["id"]),
-                "when": datetime.fromtimestamp(float(r["ts"])).strftime(
-                    "%Y-%m-%d %H:%M"),
+                "when": datetime.fromtimestamp(
+                    float(r["ts"]), tz=tz).strftime("%Y-%m-%d %H:%M"),
                 "kind": r["kind"],
                 "summary": r["summary"],
                 "topic": str(r.get("topic") or ""),
