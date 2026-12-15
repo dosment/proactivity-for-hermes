@@ -115,7 +115,7 @@ class AutoTuneTests(unittest.TestCase):
         self.s.not_useful()
         report = self.s.look()
         self.assertEqual(report.tune["mode"], "auto")
-        self.assertIn("Tuned: fewer hubspot ticket updates items "
+        self.assertIn("less about hubspot ticket updates going forward "
                       "(3 marked not useful in 30 days)", self.s.sent()[-1])
         self.assertIn("undo", self.s.sent()[-1])
         self.assertIn(TOPIC, self.s.prefs.less_about)
@@ -125,7 +125,8 @@ class AutoTuneTests(unittest.TestCase):
         self.assertEqual(changes[0]["origin"], "auto")
         # Once applied, never re-applied.
         self.s.look(window="afternoon")
-        self.assertNotIn("Tuned:", self.s.sent()[-1])
+        self.assertNotIn("less about hubspot ticket updates",
+                         self.s.sent()[-1])
 
     def test_no_tune_only_ping(self):
         self.s.not_useful()
@@ -237,8 +238,9 @@ class ParkedProposalTests(unittest.TestCase):
             report = s.look()
             self.assertEqual(report.tune["mode"], "park")
             pid = report.tune["id"]
-            self.assertIn(f"Decision needed (#{pid}): Show fewer "
-                          "hubspot ticket updates items?", s.sent()[-1])
+            self.assertIn("Show fewer hubspot ticket updates items?",
+                          s.sent()[-1])
+            self.assertNotIn("Decision needed", s.sent()[-1])
             self.assertEqual(s.prefs.less_about, [])
             row = s.fx.state.get_pending(pid)
             self.assertEqual(row["category"], "update_preference")

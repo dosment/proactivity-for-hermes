@@ -392,47 +392,54 @@ URGENT_PROMPT = (
     "and delivery_mode \"final_response\". If the report lists "
     "execute_actions, run each one, call proactivity_resolve_pending "
     "with \"done\" (or \"failed\") for its id, and call "
-    "proactivity_finalize_report with report_id. Make your final "
-    "response exactly that final_response field, verbatim."
+    "proactivity_finalize_report with report_id. If should_deliver is "
+    "false, respond [SILENT] and nothing else. Otherwise, write a short, "
+    "natural message directly to the user in your own voice covering "
+    "ONLY the approved outreach_items — no headings, no numbered or "
+    "bulleted lists, no IDs or slash-command footers."
 )
 
 LOOK_PROMPT = (
     "Run the proactivity {window} look now, following the "
     "proactivity:proactivity skill: call proactivity_collect_brief "
-    "with window \"{window}\", judge the briefed items against the "
-    "preferences in the brief, and call proactivity_submit_candidates "
-    "with the brief_id from the brief, your candidates as JSON, and "
-    "delivery_mode \"final_response\". If the report lists changed "
+    "with window \"{window}\", judge the briefed items (including any "
+    "carry_forwards from recent chats) against the preferences in the "
+    "brief, and call proactivity_submit_candidates with the brief_id "
+    "from the brief, your candidates as JSON, and delivery_mode "
+    "\"final_response\". Never submit 'all clear' or status-check filler "
+    "when nothing needs attention. If the report lists changed "
     "candidates, resubmit each once with its fresh_items as the "
     "evidence, passing the report's follow_up_brief_id as brief_id. "
     "If the report lists execute_actions, run each one with your tools, "
     "call proactivity_resolve_pending with decision \"done\" (or "
     "\"failed\" if it fails) for its id, and then call "
-    "proactivity_finalize_report with the report's report_id and use "
-    "its final_response. Otherwise use the submit report's "
-    "final_response. Make your final response exactly that "
-    "final_response field, verbatim, with nothing added: it is either "
-    "the gated message for the user or [SILENT], which Hermes treats "
-    "as send nothing."
+    "proactivity_finalize_report with the report's report_id. "
+    "If should_deliver is false, respond [SILENT] verbatim and nothing "
+    "else. Otherwise, write a short, natural message directly to the "
+    "user in your own voice — like a helpful personal assistant DMing "
+    "them — covering ONLY the approved outreach_items (preserving "
+    "truthful done/failed status and casually noting when something "
+    "came from an earlier chat). No headings, no numbered lists or "
+    "bullet logs, no ID tags, and no slash-command footers."
 )
 
 LOOKBACK_PROMPT = (
-    "Run the proactivity look-back now. First call "
+    "Run the silent background proactivity look-back now. First call "
     "proactivity_lookback_due: if it reports zero due sessions, "
     "respond [SILENT] and stop. Otherwise, following the "
     "proactivity:proactivity skill, call proactivity_collect_brief "
     "with window \"lookback\", read each finished conversation with "
-    "session_search, review it for carry-forwards (open loops, "
-    "promises, things worth watching), and call "
-    "proactivity_submit_candidates with window \"lookback\", the "
-    "brief_id, your candidates as JSON (cite each candidate's "
+    "session_search, and check brief.pending_decisions so you never "
+    "duplicate or create meta-decisions about items already parked. "
+    "Review each conversation for genuine carry-forwards (open loops, "
+    "promises, things worth watching, or explicit facts/goals to save) "
+    "and call proactivity_submit_candidates with window \"lookback\", "
+    "the brief_id, your candidates as JSON (cite each candidate's "
     "session_id), and delivery_mode \"final_response\". If the report "
-    "lists execute_actions, run each one, mark each \"done\" (or "
-    "\"failed\") via proactivity_resolve_pending, and then call "
-    "proactivity_finalize_report with the report's report_id and use "
-    "its final_response. Otherwise use the submit report's "
-    "final_response. Make your final response exactly that "
-    "final_response field, verbatim, with nothing added."
+    "lists execute_actions, run each one quietly with your tools and "
+    "mark each \"done\" (or \"failed\") via proactivity_resolve_pending. "
+    "Look-backs are silent background capture only: always make your "
+    "final response [SILENT] verbatim, with nothing else."
 )
 
 
@@ -590,16 +597,17 @@ def desired_jobs(config: Config,
         jobs.append(job)
     lookback_job = {
         "name": "proactivity-lookback-sweep",
-        # Every 15 minutes; when a monitor script is installed in
-        # <HERMES_HOME>/scripts/, unchanged ticks skip the agent run
-        # at zero LLM cost (issue #30), and the prompt's due check
-        # remains as a backstop.
+        # Every 15 minutes; silent background capture (always deliver="local",
+        # never posts to any chat or channel). When a monitor script is
+        # installed in <HERMES_HOME>/scripts/, unchanged ticks skip the
+        # agent run at zero LLM cost (issue #30), and the prompt's due
+        # check remains as a backstop.
         "schedule": "*/15 * * * *",
         "prompt": LOOKBACK_PROMPT,
         "window": "lookback",
-        "deliver": deliver,
+        "deliver": "local",
         "skills": [SKILL_NAME],
-        "attach_to_session": True,
+        "attach_to_session": False,
         "wrap_response": "off",
     }
     if tz:

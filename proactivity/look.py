@@ -85,20 +85,32 @@ _EXPIRY_REASONS = {
 LOOKBACK_NOTE = (
     "These are finished conversations, not source items. Read each "
     "one with session_search (pass the session_id) before judging it. "
-    "Candidates from a look-back cite the session_id in their "
-    "session_id field and carry no source evidence; they are "
-    "delivered labelled as conversation notes, not source-verified "
-    "facts."
+    "Look-backs run silently in the background and never message the "
+    "user directly: anything you submit is captured quietly for the "
+    "next scheduled look (or executed silently if permitted). Check "
+    "pending_decisions so you do not duplicate or create meta-decisions "
+    "about something already parked. Candidates cite the session_id "
+    "field and carry no source evidence."
 )
 
 
 def _format_line(line: str, verified: bool) -> str:
-    """Prefix unverified look-back items so delivered text visibly
-    distinguishes conversation notes from source-verified facts
-    (issue #28)."""
+    """Attribute conversation-sourced items naturally without pretending
+    they were freshly verified against a live source."""
     if verified:
         return line
-    return f"From our conversation (unverified): {line}"
+    return f"From our earlier chat: {line}"
+
+
+def _ask_if_needed(text: str, prompt: str) -> str:
+    """Append a natural conversational question when a decision summary
+    is not already phrased as a question."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return prompt
+    if cleaned.endswith("?"):
+        return cleaned
+    return f"{cleaned.rstrip('.')} — {prompt}"
 
 
 def _occurrence_start(item: Item, tz=None) -> float:
@@ -189,10 +201,15 @@ class LookReport:
     # Pending decisions re-surfaced or expired by this look (issue #56).
     reminded: list = field(default_factory=list)    # pending ids
     expired: list = field(default_factory=list)     # pending ids
+    # Summaries captured silently during a background look-back.
+    captured: list = field(default_factory=list)
+    # Structured approved items for the agent to compose into a natural
+    # outreach message (empty when nothing should be sent).
+    outreach_items: list = field(default_factory=list)
+    should_deliver: bool = False
     report_id: str = ""
     text: str = ""                                  # composed message
-    # What a cron session must return verbatim as its final response:
-    # the composed message, or [SILENT] when there is nothing to send.
+    # Clean plain-prose fallback (or [SILENT] when nothing should be sent).
     final_response: str = "[SILENT]"
 
     def to_dict(self) -> dict:
@@ -211,6 +228,7 @@ class LookReport:
             "decisions": self.decisions,
             "executed": self.executed,
             "execute_actions": self.to_execute,
+            "captured": self.captured,
             "dropped": self.dropped,
             "rejected": self.rejected,
             "invalid_candidates": self.invalid_candidates,
@@ -233,6 +251,8 @@ class LookReport:
             "coverage_notes": self.coverage_notes,
             "reminded": self.reminded,
             "expired": self.expired,
+            "should_deliver": self.should_deliver,
+            "outreach_items": self.outreach_items,
             "text": self.text,
             "final_response": self.final_response,
         }
@@ -474,10 +494,12 @@ class LookEngine:
                 cov = None
             if not cov:
                 continue
-            text = (f"Coverage: {source_health.display_name(name)} sees "
-                    f"{cov['sees']}.")
+            text = (f"Just so you know, {source_health.display_name(name)} "
+                    f"can see {cov['sees']}")
             if cov.get("cannot_see"):
-                text += f" It cannot see {cov['cannot_see']}."
+                text += f", and can't see {cov['cannot_see']}."
+            else:
+                text += "."
             out.append({"source": name, "text": text})
         return out
 
@@ -591,14 +613,32 @@ class LookEngine:
                 deadline = float(entry["deadline_ts"])
             else:
                 deadline = None
-            if deadline is None:
-                self._review_undated(entry, age, reminders, expiries)
-                continue
             text = " ".join([
                 entry["summary"],
                 str((entry.get("action") or {}).get("description", "")),
             ])
             blocked = self.preferences.blocked_by(text) is not None
+            if int(entry.get("awaiting_first_surface") or 0) == 1:
+                if blocked:
+                    if age >= PENDING_TTL:
+                        expiries.append({"entry": entry, "reason": "ttl",
+                                         "silent": True})
+                    continue
+                if deadline is not None and now > deadline + PENDING_DEADLINE_GRACE:
+                    expiries.append({"entry": entry, "reason": "deadline_passed",
+                                     "silent": False})
+                    continue
+                reminders.append({
+                    "entry": entry,
+                    "deadline": deadline,
+                    "when": (source_health._when(deadline, tz)
+                             if deadline is not None else None),
+                    "first_surface": True,
+                })
+                continue
+            if deadline is None:
+                self._review_undated(entry, age, reminders, expiries)
+                continue
             if now > deadline + PENDING_DEADLINE_GRACE:
                 expiries.append({"entry": entry, "reason": "deadline_passed",
                                  "silent": blocked})
@@ -620,27 +660,32 @@ class LookEngine:
 
     @staticmethod
     def _reminder_line(rem: dict) -> str:
-        pid = rem["entry"]["id"]
+        entry = rem["entry"]
+        summary = entry["summary"]
+        if rem.get("first_surface"):
+            body = _ask_if_needed(summary, "want me to go ahead with this?")
+            if entry.get("evidence"):
+                return body
+            return _format_line(body, False)
         if rem.get("deadline") is None:
-            return (f"Reminder (#{pid}): {rem['entry']['summary']}, still "
-                    f"waiting on your decision; parked with no deadline "
-                    f"set (reply, or /proactivity approve {pid} / "
-                    f"decline {pid})")
+            body = _ask_if_needed(summary, "still want to go ahead with it?")
+            return f"Checking back in on something still waiting on you: {body}"
         overdue = rem["deadline"] < time.time()
         due = "was due" if overdue else "due"
-        return (f"Reminder (#{pid}): {rem['entry']['summary']}, still "
-                f"waiting on your decision; {due} {rem['when']} "
-                f"(reply, or /proactivity approve {pid} / decline {pid})")
+        body = _ask_if_needed(summary, "want me to go ahead with this?")
+        return f"Checking back in ({due} {rem['when']}): {body}"
 
     @staticmethod
     def _expiry_line(expiries: list[dict]) -> str:
         n = len(expiries)
-        noun = "decision" if n == 1 else "decisions"
-        parts = [f"#{e['entry']['id']} {e['entry']['summary']} "
+        parts = [f"{e['entry']['summary']} "
                  f"({_EXPIRY_REASONS.get(e['reason'], e['reason'])})"
                  for e in expiries]
-        return (f"{n} earlier {noun} expired unanswered: "
-                + "; ".join(parts) + ".")
+        if n == 1:
+            return ("Letting go of an older item that didn't get a "
+                    f"go-ahead: {parts[0]}.")
+        return (f"Letting go of {n} older items that didn't get a "
+                "go-ahead: " + "; ".join(parts) + ".")
 
     # -- self-steering (issue #54) -----------------------------------------
 
@@ -811,6 +856,19 @@ class LookEngine:
             brief["lookbacks"] = self.state.due_lookbacks(
                 time.time(), self.idle_delay_seconds)
             brief["lookback_note"] = LOOKBACK_NOTE
+            brief["pending_decisions"] = [
+                {"id": r["id"], "category": r["category"],
+                 "summary": r["summary"]}
+                for r in self.state.list_pending()
+            ]
+        elif window != "urgent":
+            carry = [
+                n for n in self.state.list_lookback_notes(status="queued")
+                if self.preferences.blocked_by(
+                    f"{n.get('summary', '')} {n.get('detail', '')}") is None
+            ]
+            if carry:
+                brief["carry_forwards"] = carry
         return brief
 
     def collect_brief(self, window: str) -> dict:
@@ -846,13 +904,15 @@ class LookEngine:
         brief = self.build_brief(window, items, upcoming_items=upcoming_items)
         brief_id = uuid.uuid4().hex
         lookback_ids = [e["session_id"] for e in brief.get("lookbacks", [])]
+        carry_forwards = list(brief.get("carry_forwards") or [])
         upcoming_payload = [
             {"item": it.to_dict(), "occurrence_start": occ}
             for it, occ in upcoming_pairs
         ]
         self.state.save_brief(
             brief_id, window, [i.to_dict() for i in items],
-            watermarks, lookback_ids, upcoming=upcoming_payload)
+            watermarks, lookback_ids, upcoming=upcoming_payload,
+            carry_forwards=carry_forwards)
         self._window_briefs[window] = brief_id
         brief["brief_id"] = brief_id
         return brief
@@ -1003,13 +1063,13 @@ class LookEngine:
         return text
 
     @staticmethod
-    def _format_preview_block(preview: str) -> str:
-        if not preview:
+    def _format_artifact_block(art_path: Optional[Path],
+                               preview: str) -> str:
+        if art_path is None:
             return ""
-        indented = "\n".join(
-            f"  {ln}" if ln else "" for ln in preview.splitlines()
-        )
-        return f"\n  Preview:\n{indented}"
+        if preview:
+            return f"\n\n{preview}\n(Saved to {art_path})"
+        return f"\n(Saved to {art_path})"
 
     def _write_artifact(self, report_id: str, index: int,
                         cand: Candidate) -> tuple[Optional[Path], str]:
@@ -1046,10 +1106,12 @@ class LookEngine:
                 delivery_mode: str = "router",
                 lookback_ids: Optional[list] = None,
                 invalid_candidates: int = 0,
-                upcoming_pairs: Optional[list[tuple[Item, float]]] = None
+                upcoming_pairs: Optional[list[tuple[Item, float]]] = None,
+                carry_forwards: Optional[list[dict]] = None,
                 ) -> LookReport:
         dry = self.router.dry_run
         upcoming_pairs = upcoming_pairs or []
+        carry_forwards = carry_forwards or []
         report = LookReport(window=window, items_briefed=len(items),
                             upcoming_briefed=len(upcoming_pairs),
                             candidates=len(candidates),
@@ -1071,8 +1133,13 @@ class LookEngine:
                            f"window={window}")
             return report
 
+        carry_sessions = {
+            str(c.get("session_id")) for c in carry_forwards
+            if c.get("session_id")
+        }
         context = {"window": window,
-                   "lookback_ids": set(lookback_ids or [])}
+                   "lookback_ids": set(lookback_ids or []),
+                   "carry_forward_sessions": carry_sessions}
 
         # Preferences enforcement: never-surface topics die here, in code,
         # regardless of what the model proposed.
@@ -1198,7 +1265,8 @@ class LookEngine:
                     redelivered.add(int(row["id"]))
         reminders = sorted(
             (r for r in reminders if r["entry"]["id"] not in redelivered),
-            key=lambda r: (r["deadline"] is None, r["deadline"] or 0.0))
+            key=lambda r: (not r.get("first_surface"),
+                           r["deadline"] is None, r["deadline"] or 0.0))
         low_cap = LOW_LEVEL_CAP
         if self.preferences.level == "low":
             # Soonest deadlines first; when the look has new work, at
@@ -1266,10 +1334,23 @@ class LookEngine:
         verdicts: list[ActionVerdict] = permits.apply(
             surviving, executor=executor, persist=False)
 
+        # Look-backs run silently in the background: they capture tasks,
+        # memories, parked decisions (marked awaiting_first_surface), and
+        # carry-forward notes for the next scheduled look without ever
+        # posting a chat or channel message.
+        if window == "lookback":
+            return self._finish_silent_lookback(
+                report=report,
+                verdicts=verdicts,
+                executor=executor,
+                lookback_ids=lookback_ids or [],
+                dry=dry,
+            )
+
         # Pre-allocate decision IDs and materialize prepared-work
-        # artifacts so delivered lines carry both `#<id>` handles (#38)
-        # and artifact file paths (#50 Finding 4). Track newly created
-        # rows/files so a failed delivery rolls them back cleanly (#18).
+        # artifacts so outreach items carry both pending IDs and artifact
+        # files (#50 Finding 4). Track newly created rows/files so a
+        # failed delivery rolls them back cleanly (#18).
         decision_pids: dict[int, Optional[int]] = {}
         newly_created_pids: list[int] = []
         artifact_paths: dict[int, Path] = {}
@@ -1303,10 +1384,11 @@ class LookEngine:
                         decision_pids[idx] = pid
                         newly_created_pids.append(pid)
 
-        # Compose the message and the tentative outcome lists. State
-        # changes for verdicts (execution hand-back rows, delivered log)
-        # happen only after delivery is assured.
+        # Compose natural outreach prose and structured outreach_items.
+        # State changes for verdicts (execution hand-back rows, delivered
+        # log) happen only after delivery is assured.
         lines: list[str] = []
+        outreach_items: list[dict] = []
         report_entries: list[dict] = []
         delivered_summaries: list[str] = []
         pending_verdicts: list[tuple[int, ActionVerdict]] = []
@@ -1315,30 +1397,48 @@ class LookEngine:
             cand = verdict.candidate
             art_path = artifact_paths.get(idx)
             art_preview = artifact_previews.get(idx, "")
-            art_suffix = (
-                f" [artifact: {art_path}]{self._format_preview_block(art_preview)}"
-                if art_path is not None else ""
-            )
+            art_suffix = self._format_artifact_block(art_path, art_preview)
+            art_meta = {
+                "artifact_path": str(art_path) if art_path else None,
+                "artifact_preview": art_preview or None,
+            }
             if verdict.verdict == "execute":
                 if cand.action:
                     if executor is not None:
                         if dry:
                             line = _format_line(
-                                f"Would run: {cand.summary} "
-                                "(dry run; nothing was executed)",
+                                f"Would handle (dry run): {cand.summary}",
                                 verdict.verified)
+                            item_dict = {
+                                "type": "execution_dry_run",
+                                "summary": cand.summary,
+                                "text": line,
+                                "from_conversation": not verdict.verified,
+                                **art_meta,
+                            }
                             lines.append(line)
+                            outreach_items.append(item_dict)
                             report_entries.append(
-                                {"type": "static", "text": line})
+                                {"type": "static", "text": line,
+                                 "item": item_dict})
                         else:
                             executor(cand)
                             report.executed.append(cand.summary)
                             line = _format_line(
-                                f"Done: {cand.summary}{art_suffix}",
+                                f"Took care of this: {cand.summary}{art_suffix}",
                                 verdict.verified)
+                            item_dict = {
+                                "type": "executed",
+                                "summary": cand.summary,
+                                "text": line,
+                                "from_conversation": not verdict.verified,
+                                **art_meta,
+                            }
                             lines.append(line)
+                            outreach_items.append(item_dict)
                             report_entries.append(
-                                {"type": "static", "text": line})
+                                {"type": "static", "text": line,
+                                 "item": item_dict})
                     else:
                         entry = {
                             "type": "execute",
@@ -1352,85 +1452,146 @@ class LookEngine:
                         report_entries.append(entry)
                         if delivery_mode == "final_response":
                             line = _format_line(
-                                f"Approved, not yet run: {cand.summary} "
-                                "(permitted category; not confirmed done)"
-                                f"{art_suffix}",
+                                f"Approved to run (not done yet): "
+                                f"{cand.summary}{art_suffix}",
                                 verdict.verified)
                         else:
                             line = _format_line(
-                                f"Approved to run: {cand.summary} "
-                                "(permitted category; the session runs it "
-                                f"and confirms){art_suffix}",
+                                f"Running now: {cand.summary}{art_suffix}",
                                 verdict.verified)
                         lines.append(line)
+                        outreach_items.append({
+                            "type": "execution_pending",
+                            "summary": cand.summary,
+                            "text": line,
+                            "from_conversation": not verdict.verified,
+                            **art_meta,
+                        })
                 else:
                     delivered_summaries.append(cand.summary)
                     line = _format_line(
                         f"{cand.summary}{art_suffix}", verdict.verified)
+                    item_dict = {
+                        "type": ("prepared" if cand.kind == "prepared"
+                                 else "info"),
+                        "summary": cand.summary,
+                        "text": line,
+                        "from_conversation": not verdict.verified,
+                        **art_meta,
+                    }
                     lines.append(line)
-                    report_entries.append({"type": "static", "text": line})
+                    outreach_items.append(item_dict)
+                    report_entries.append(
+                        {"type": "static", "text": line, "item": item_dict})
             else:
                 if cand.action:
                     pending_verdicts.append((idx, verdict))
                     pid = decision_pids.get(idx)
-                    if pid is not None:
-                        line = _format_line(
-                            f"Decision needed (#{pid}): {cand.summary} "
-                            f"(reply, or /proactivity approve {pid} / "
-                            f"decline {pid}){art_suffix}",
-                            verdict.verified)
-                    else:
-                        line = _format_line(
-                            f"Decision needed: {cand.summary} "
-                            f"(reply to approve or decline){art_suffix}",
-                            verdict.verified)
+                    body = _ask_if_needed(
+                        cand.summary, "want me to go ahead with this?")
+                    line = _format_line(f"{body}{art_suffix}", verdict.verified)
+                    item_dict = {
+                        "type": "decision",
+                        "pending_id": pid,
+                        "summary": cand.summary,
+                        "text": line,
+                        "from_conversation": not verdict.verified,
+                        **art_meta,
+                    }
                     lines.append(line)
-                    report_entries.append({"type": "static", "text": line})
+                    outreach_items.append(item_dict)
+                    report_entries.append(
+                        {"type": "static", "text": line, "item": item_dict})
                 else:
                     delivered_summaries.append(cand.summary)
-                    line = _format_line(
-                        f"Decision needed: {cand.summary}{art_suffix}",
-                        verdict.verified)
+                    body = _ask_if_needed(
+                        cand.summary, "how would you like to handle this?")
+                    line = _format_line(f"{body}{art_suffix}", verdict.verified)
+                    item_dict = {
+                        "type": "decision",
+                        "pending_id": None,
+                        "summary": cand.summary,
+                        "text": line,
+                        "from_conversation": not verdict.verified,
+                        **art_meta,
+                    }
                     lines.append(line)
-                    report_entries.append({"type": "static", "text": line})
+                    outreach_items.append(item_dict)
+                    report_entries.append(
+                        {"type": "static", "text": line, "item": item_dict})
 
-        # Issue #56: reminders for parked decisions (skipping any the
-        # look just re-delivered) and one aggregated expiry line.
+        # Issue #56: reminders (and first-surface items captured silently
+        # by look-backs) plus one aggregated expiry note.
         fresh_pids = {pid for pid in decision_pids.values()
                       if pid is not None}
         reminders = [r for r in reminders
                      if r["entry"]["id"] not in fresh_pids]
         for rem in reminders:
             line = self._reminder_line(rem)
+            is_first = bool(rem.get("first_surface"))
+            item_dict = {
+                "type": "decision" if is_first else "reminder",
+                "pending_id": rem["entry"]["id"],
+                "summary": rem["entry"]["summary"],
+                "text": line,
+                "first_surface": is_first,
+                "from_conversation": not bool(rem["entry"].get("evidence")),
+                "deadline": rem.get("when"),
+            }
             lines.append(line)
-            report_entries.append({"type": "static", "text": line})
+            outreach_items.append(item_dict)
+            report_entries.append(
+                {"type": "static", "text": line, "item": item_dict})
         visible_expiries = [e for e in expiries if not e.get("silent")]
         if visible_expiries:
             line = self._expiry_line(visible_expiries)
+            item_dict = {
+                "type": "expired",
+                "summary": line,
+                "text": line,
+                "expired_ids": [e["entry"]["id"] for e in visible_expiries],
+            }
             lines.append(line)
-            report_entries.append({"type": "static", "text": line})
+            outreach_items.append(item_dict)
+            report_entries.append(
+                {"type": "static", "text": line, "item": item_dict})
 
         # Issue #55: source health lines ride on scheduled looks only.
-        # They are operational, so the volume dial's info filter and cap
-        # never drop them; quiet hours and pause already returned above.
         # Issue #60: one-time coverage notes follow the same rules.
         health_lines: list[dict] = []
         coverage_lines: list[dict] = []
-        if window not in ("urgent", "lookback"):
+        if window != "urgent":
             coverage_lines = self._coverage_lines()
             for c in coverage_lines:
+                item_dict = {
+                    "type": "coverage",
+                    "source": c["source"],
+                    "summary": c["text"],
+                    "text": c["text"],
+                }
                 lines.append(c["text"])
-                report_entries.append({"type": "static", "text": c["text"]})
+                outreach_items.append(item_dict)
+                report_entries.append(
+                    {"type": "static", "text": c["text"], "item": item_dict})
             health_lines = self._health_lines()
             for h in health_lines:
+                item_dict = {
+                    "type": "health",
+                    "source": h["source"],
+                    "health_type": h["type"],
+                    "summary": h["text"],
+                    "text": h["text"],
+                }
                 lines.append(h["text"])
-                report_entries.append({"type": "static", "text": h["text"]})
+                outreach_items.append(item_dict)
+                report_entries.append(
+                    {"type": "static", "text": h["text"], "item": item_dict})
 
         # Issue #54: one preference change per scheduled look. It rides
         # a message the look is sending anyway, never a tune-only ping,
         # and a parked proposal respects the low volume cap.
         tune: Optional[dict] = None
-        if window not in ("urgent", "lookback") and lines:
+        if window != "urgent" and lines:
             tune = self._plan_tune()
             if tune and tune["mode"] == "park" \
                     and self.preferences.level == "low" \
@@ -1438,9 +1599,16 @@ class LookEngine:
                 tune = None
         if tune is not None:
             if tune["mode"] == "auto":
-                line = (f"Tuned: fewer {tune['value']} items "
-                        f"({tune['signal']}). Reply 'undo' to reverse, "
-                        "or /proactivity undo.")
+                line = (f"I'll bring up less about {tune['value']} going "
+                        f"forward ({tune['signal']}) — just say undo if "
+                        "you'd rather keep seeing it.")
+                item_dict = {
+                    "type": "tuned",
+                    "summary": line,
+                    "text": line,
+                    "value": tune["value"],
+                    "signal": tune["signal"],
+                }
             else:
                 question = self._tune_question(tune)
                 pid = None
@@ -1454,17 +1622,24 @@ class LookEngine:
                                 "description": question})
                     newly_created_pids.append(pid)
                 tune["id"] = pid
-                handle = f" (#{pid})" if pid is not None else ""
-                tail = (f" (reply, or /proactivity approve {pid} / "
-                        f"decline {pid})") if pid is not None else ""
-                line = f"Decision needed{handle}: {question}{tail}"
+                line = question
+                item_dict = {
+                    "type": "decision",
+                    "pending_id": pid,
+                    "summary": question,
+                    "text": line,
+                    "from_conversation": False,
+                }
             lines.append(line)
-            report_entries.append({"type": "static", "text": line})
+            outreach_items.append(item_dict)
+            report_entries.append(
+                {"type": "static", "text": line, "item": item_dict})
 
         delivered_ok = True
         if lines:
-            header = f"Proactivity {window} look:"
-            report.text = "\n".join([header] + [f"- {l}" for l in lines])
+            report.text = "\n\n".join(lines)
+            report.should_deliver = True
+            report.outreach_items = outreach_items
             if delivery_mode == "final_response" and not dry:
                 report.final_response = report.text
             else:
@@ -1489,7 +1664,9 @@ class LookEngine:
         report.health_notices = health_lines
         report.coverage_notes = [c["source"] for c in coverage_lines]
         report.tune = tune
-        report.reminded = [r["entry"]["id"] for r in reminders]
+        first_surface_rems = [r for r in reminders if r.get("first_surface")]
+        repeat_rems = [r for r in reminders if not r.get("first_surface")]
+        report.reminded = [r["entry"]["id"] for r in repeat_rems]
         report.expired = [e["entry"]["id"] for e in expiries]
         report.artifacts = [
             {
@@ -1503,7 +1680,10 @@ class LookEngine:
         if dry:
             # Issue #11: a dry run reports what would happen and
             # changes no state whatsoever.
-            report.decisions = [None] * len(pending_verdicts)
+            report.decisions = (
+                [None] * len(pending_verdicts)
+                + [r["entry"]["id"] for r in first_surface_rems]
+            )
             report.to_execute = [
                 {"id": None, "summary": v.candidate.summary,
                  "action": v.candidate.action}
@@ -1526,7 +1706,11 @@ class LookEngine:
             report.decisions.append(tune["id"])
         for c in coverage_lines:
             self.state.mark_coverage_announced(c["source"])
-        for rem in reminders:
+        for rem in first_surface_rems:
+            self.state.mark_pending_surfaced(
+                rem["entry"]["id"], deadline_ts=rem["deadline"])
+            report.decisions.append(rem["entry"]["id"])
+        for rem in repeat_rems:
             self.state.mark_pending_reminded(
                 rem["entry"]["id"], deadline_ts=rem["deadline"])
         for exp in expiries:
@@ -1596,9 +1780,9 @@ class LookEngine:
             for u_item, occ_start in upcoming_pairs:
                 if u_item.dedupe_key not in capped_keys:
                     self.state.mark_upcoming_seen(u_item.dedupe_key, occ_start)
-            if window == "lookback":
-                for session_id in lookback_ids or []:
-                    self.state.mark_lookback_done(session_id)
+            if carry_forwards:
+                self.state.mark_lookback_notes_consumed(
+                    [c["id"] for c in carry_forwards if c.get("id") is not None])
             self._apply_held_plan(held_plan)
 
         # Record structured activity log entry (issue #39).
@@ -1609,6 +1793,7 @@ class LookEngine:
                                    if a.get("id") is not None],
             "decision_ids": [pid for pid in report.decisions
                              if pid is not None],
+            "captured": list(report.captured),
             "dropped": report.dropped,
             "rejected": report.rejected,
             "held": report.held,
@@ -1629,15 +1814,124 @@ class LookEngine:
             f"decisions={len(report.decisions)}")
         return report
 
+    def _finish_silent_lookback(self, report: LookReport,
+                                verdicts: list[ActionVerdict],
+                                executor: Optional[Callable],
+                                lookback_ids: list[str],
+                                dry: bool) -> LookReport:
+        """Silent background capture for finished conversations.
+
+        Never posts to any chat or channel (final_response stays [SILENT]).
+        Permitted actions execute quietly (or hand back in execute_actions),
+        parked decisions are stored with awaiting_first_surface=1 so the
+        next scheduled look presents them naturally, and non-action
+        carry-forwards are queued in lookback_notes for the next scheduled
+        look to review alongside live sources.
+        """
+        report.should_deliver = False
+        report.text = ""
+        report.final_response = "[SILENT]"
+        report.outreach_items = []
+        for idx, verdict in enumerate(verdicts):
+            cand = verdict.candidate
+            if verdict.verdict == "execute" and cand.action:
+                if executor is not None:
+                    if not dry:
+                        executor(cand)
+                        report.executed.append(cand.summary)
+                else:
+                    if dry:
+                        report.to_execute.append({
+                            "id": None, "summary": cand.summary,
+                            "action": cand.action})
+                    else:
+                        category = normalize_category(
+                            cand.action.get("category", ""))
+                        pid = self.state.add_pending(
+                            category=category, summary=cand.summary,
+                            action=cand.action, evidence=cand.evidence_refs())
+                        self.state.transition_pending_status(
+                            pid, "pending", "approved")
+                        report.to_execute.append({
+                            "id": pid, "summary": cand.summary,
+                            "action": cand.action})
+            elif verdict.verdict != "execute" and cand.action:
+                report.captured.append(cand.summary)
+                if dry:
+                    report.decisions.append(None)
+                else:
+                    category = normalize_category(
+                        cand.action.get("category", ""))
+                    existing = self.state.find_pending(
+                        category, cand.summary, cand.action or {})
+                    if existing is not None:
+                        report.decisions.append(int(existing["id"]))
+                    else:
+                        pid = self.state.add_pending(
+                            category=category,
+                            summary=cand.summary,
+                            action=cand.action,
+                            evidence=cand.evidence_refs(),
+                            deadline_ts=_deadline_of(
+                                cand.evidence, tz=self._tz),
+                            awaiting_first_surface=True,
+                        )
+                        report.decisions.append(pid)
+            else:
+                report.captured.append(cand.summary)
+                if not dry:
+                    self.state.add_lookback_note(
+                        session_id=cand.session_id or "",
+                        kind=cand.kind,
+                        summary=cand.summary,
+                        detail=cand.detail,
+                        topic=cand.topic,
+                    )
+
+        if dry:
+            return report
+
+        for session_id in lookback_ids:
+            self.state.mark_lookback_done(session_id)
+        self.state.record_look_history(report.report_id, "lookback", {
+            "delivered": [],
+            "executed": list(report.executed),
+            "execute_action_ids": [a["id"] for a in report.to_execute
+                                   if a.get("id") is not None],
+            "decision_ids": [pid for pid in report.decisions
+                             if pid is not None],
+            "captured": list(report.captured),
+            "dropped": report.dropped,
+            "rejected": report.rejected,
+            "held": report.held,
+            "blocked_topics": list(report.blocked_topics),
+            "capped_by_level": report.capped_by_level,
+            "health_notices": [],
+            "merged": list(report.merged),
+            "tune": None,
+            "deprioritized": report.deprioritized,
+            "coverage_notes": [],
+            "reminded_ids": [],
+            "expired_ids": [],
+        })
+        self.state.log(
+            "info", "lookback_captured",
+            f"report={report.report_id} captured={len(report.captured)} "
+            f"decisions={len(report.decisions)} "
+            f"execute={len(report.to_execute)}")
+        return report
+
     def finalize_report(self, report_id: str) -> dict:
-        """Build final_response for a scheduled look from the actual
-        post-execution statuses of its permitted actions (issue #27)."""
+        """Build outreach_items and natural final_response for a scheduled
+        look from the actual post-execution statuses of its permitted
+        actions (issue #27)."""
         stored = self.state.get_report(report_id)
         if stored is None:
             raise ValueError(
                 f"report {report_id!r} is unknown or expired")
         window = stored["window"]
         lines: list[str] = []
+        outreach_items: list[dict] = []
         actions: list[dict] = []
         for entry in stored.get("entries", []):
             if entry.get("type") == "execute":
@@ -1649,33 +1943,54 @@ class LookEngine:
                 status = row["status"] if row is not None else "unknown"
                 actions.append({"id": pid, "status": status})
                 if status == "done":
-                    line = (f"Done: {summary} "
-                            "(run under your standing permit)")
+                    line = f"Took care of this: {summary}"
+                    item_type = "executed"
                 elif status == "failed":
-                    line = (f"Could not run: {summary} "
-                            "(permitted action failed)")
+                    line = (f"Tried to handle this, but it didn't go "
+                            f"through: {summary}")
+                    item_type = "execution_failed"
                 else:
-                    line = (f"Approved, not yet run: {summary} "
-                            "(permitted category; not confirmed done)")
+                    line = f"Approved to run (not done yet): {summary}"
+                    item_type = "execution_pending"
                 art = entry.get("artifact_path")
+                art_preview = str(entry.get("artifact_preview") or "")
                 if art:
-                    line += (
-                        f" [artifact: {art}]"
-                        f"{self._format_preview_block(str(entry.get('artifact_preview') or ''))}"
-                    )
-                lines.append(_format_line(line, verified))
+                    line += self._format_artifact_block(
+                        Path(art), art_preview)
+                formatted = _format_line(line, verified)
+                lines.append(formatted)
+                outreach_items.append({
+                    "type": item_type,
+                    "pending_id": pid,
+                    "summary": summary,
+                    "text": formatted,
+                    "from_conversation": not verified,
+                    "artifact_path": art,
+                    "artifact_preview": art_preview or None,
+                })
             else:
-                lines.append(str(entry.get("text", "")))
+                text_line = str(entry.get("text", ""))
+                lines.append(text_line)
+                item = entry.get("item")
+                if isinstance(item, dict):
+                    outreach_items.append(item)
+                else:
+                    outreach_items.append({
+                        "type": "info", "summary": text_line,
+                        "text": text_line})
         if lines:
-            header = f"Proactivity {window} look:"
-            text = "\n".join([header] + [f"- {l}" for l in lines])
+            text = "\n\n".join(lines)
             final_response = text
+            should_deliver = True
         else:
             text = ""
             final_response = "[SILENT]"
+            should_deliver = False
         return {
             "report_id": report_id,
             "window": window,
+            "should_deliver": should_deliver,
+            "outreach_items": outreach_items,
             "text": text,
             "final_response": final_response,
             "actions": actions,
@@ -1712,9 +2027,11 @@ class LookEngine:
         upcoming_items = [it for it, _occ in upcoming_pairs]
         brief = self.build_brief(window, items, upcoming_items=upcoming_items)
         lookback_ids = [e["session_id"] for e in brief.get("lookbacks", [])]
+        carry_forwards = list(brief.get("carry_forwards") or [])
         candidates: list[Candidate] = []
         invalid = 0
-        if judge is not None and (items or upcoming_items or lookback_ids):
+        if judge is not None and (items or upcoming_items or lookback_ids
+                                  or carry_forwards):
             try:
                 raw = judge(brief) or []
             except Exception as exc:
@@ -1727,7 +2044,8 @@ class LookEngine:
                             judge=judge, executor=executor,
                             lookback_ids=lookback_ids,
                             invalid_candidates=invalid,
-                            upcoming_pairs=upcoming_pairs)
+                            upcoming_pairs=upcoming_pairs,
+                            carry_forwards=carry_forwards)
 
     def submit_candidates(self, window: str, candidate_dicts: list[dict],
                           brief_id: Optional[str] = None,
@@ -1768,6 +2086,7 @@ class LookEngine:
         watermarks = {k: float(v)
                       for k, v in stored["watermarks"].items()}
         lookback_ids = list(stored["lookback_ids"])
+        carry_forwards = list(stored.get("carry_forwards") or [])
         # Parse before consuming anything: a malformed candidate must
         # not destroy the brief or abort the batch (issue #25).
         items_by_key = {it.dedupe_key: it for it, _occ in upcoming_pairs}
@@ -1781,7 +2100,8 @@ class LookEngine:
                               judge=judge, delivery_mode=delivery_mode,
                               lookback_ids=lookback_ids,
                               invalid_candidates=invalid,
-                              upcoming_pairs=upcoming_pairs)
+                              upcoming_pairs=upcoming_pairs,
+                              carry_forwards=carry_forwards)
         report.brief_id = resolved_id
         if report.changed and not report.dry_run:
             # Issue #6: the brief above is consumed, but changed

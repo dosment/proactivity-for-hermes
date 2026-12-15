@@ -162,11 +162,19 @@ class LookbackIsolationTests(unittest.TestCase):
             "session_id": "sess-1",
         }], brief_id=brief["brief_id"])
         self.assertEqual(
-            report.delivered, ["You promised to send the draft Friday"])
+            report.captured, ["You promised to send the draft Friday"])
+        self.assertEqual(report.delivered, [])
+        self.assertEqual(report.final_response, "[SILENT]")
+        self.assertFalse(report.should_deliver)
         self.assertEqual(report.rejected, 0)
         # Only the briefed look-back was marked done.
         self.assertEqual(
             self.fx.state.due_lookbacks(time.time() + 10, 1800.0), [])
+        # The carry-forward is queued for the next scheduled look.
+        notes = self.fx.state.list_lookback_notes()
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["summary"],
+                         "You promised to send the draft Friday")
 
 
 # ---------------------------------------------------------------- #18, #11
@@ -448,8 +456,8 @@ class PermittedActionHandoffTests(unittest.TestCase):
             }], brief_id=brief["brief_id"])
             self.assertEqual(len(report.to_execute), 1)
             self.assertEqual(report.executed, [])
-            self.assertNotIn("Done:", report.text)
-            self.assertIn("Approved to run", report.text)
+            self.assertNotIn("Took care of this", report.text)
+            self.assertIn("Running now", report.text)
             pid = report.to_execute[0]["id"]
             self.assertIsNotNone(pid)
             self.assertEqual(
@@ -477,7 +485,7 @@ class PermittedActionHandoffTests(unittest.TestCase):
                 "morning", judge=judge, executor=lambda c: ran.append(c))
             self.assertEqual(len(ran), 1)
             self.assertEqual(report.executed, ["Wrote the notes file"])
-            self.assertIn("Done:", report.text)
+            self.assertIn("Took care of this:", report.text)
         finally:
             fx.cleanup()
 
@@ -773,7 +781,11 @@ class CronReconciliationTests(unittest.TestCase):
             self.assertEqual(job["skills"], ["proactivity:proactivity"])
             # Issue #8: attach_to_session is the real Hermes
             # argument; continuable was unknown and ignored.
-            self.assertTrue(job["attach_to_session"])
+            if job["window"] == "lookback":
+                self.assertFalse(job["attach_to_session"])
+                self.assertEqual(job["deliver"], "local")
+            else:
+                self.assertTrue(job["attach_to_session"])
             self.assertNotIn("continuable", job)
             # Issue #3: no monitor field. Hermes requires a string
             # there and the dict form crashed cronjob_manage.
@@ -781,8 +793,11 @@ class CronReconciliationTests(unittest.TestCase):
         both = desired_jobs(Config(
             data_dir=Path("/tmp/unused"), delivery_route="both",
             delivery_channel="telegram"))
+        scheduled = [j for j in both if j["window"] != "lookback"]
+        lookback = [j for j in both if j["window"] == "lookback"][0]
         self.assertTrue(
-            all(j["deliver"] == "origin,telegram" for j in both))
+            all(j["deliver"] == "origin,telegram" for j in scheduled))
+        self.assertEqual(lookback["deliver"], "local")
 
 
 # ---------------------------------------------------------------- #14, #23
@@ -1186,25 +1201,29 @@ class FinalResponseWordingTests(unittest.TestCase):
             }], brief_id=brief["brief_id"],
                 delivery_mode="final_response")
             self.assertEqual(len(report.to_execute), 1)
-            self.assertNotIn("Done:", report.final_response)
-            self.assertIn("Approved, not yet run", report.final_response)
+            self.assertNotIn("Took care of this:", report.final_response)
+            self.assertIn("Approved to run (not done yet)",
+                          report.final_response)
 
             # Even if finalize_report is called while unresolved, it
             # still must not claim completion.
             unresolved = fx.engine.finalize_report(report.report_id)
-            self.assertNotIn("Done:", unresolved["final_response"])
-            self.assertIn("Approved, not yet run",
+            self.assertNotIn("Took care of this:", unresolved["final_response"])
+            self.assertIn("Approved to run (not done yet)",
                           unresolved["final_response"])
+            self.assertEqual(unresolved["outreach_items"][0]["type"],
+                             "execution_pending")
 
-            # Once resolved done, finalize_report claims Done truthfully.
+            # Once resolved done, finalize_report claims completion truthfully.
             pid = report.to_execute[0]["id"]
             self.assertTrue(fx.state.transition_pending_status(
                 pid, "approved", "done"))
             finalized = fx.engine.finalize_report(report.report_id)
-            self.assertIn("Done: Wrote the notes file",
+            self.assertIn("Took care of this: Wrote the notes file",
                           finalized["final_response"])
-            self.assertNotIn("Approved, not yet run",
-                             finalized["final_response"])
+            self.assertNotIn("not done yet", finalized["final_response"])
+            self.assertEqual(finalized["outreach_items"][0]["type"],
+                             "executed")
         finally:
             fx.cleanup()
 
@@ -1627,9 +1646,13 @@ class FinalizeReportTests(unittest.TestCase):
 
                 final = json.loads(rt.tool_finalize_report(
                     {"report_id": submit["report_id"]}))
-                self.assertIn("Done: Wrote notes", final["final_response"])
-                self.assertIn("Could not run: Updated index",
+                self.assertIn("Took care of this: Wrote notes",
                               final["final_response"])
+                self.assertIn("didn't go through: Updated index",
+                              final["final_response"])
+                self.assertEqual(
+                    [i["type"] for i in final["outreach_items"]],
+                    ["executed", "execution_failed"])
             finally:
                 rt.close()
 
@@ -1656,25 +1679,41 @@ class FinalizeReportTests(unittest.TestCase):
 
 class LookbackUnverifiedLabelTests(unittest.TestCase):
     def test_lookback_lines_carry_unverified_label_in_text_and_final_response(self):
-        # Issue #28: look-back candidates pass with verified=False and
-        # must be visibly labelled as conversation notes, not facts.
+        # Look-backs capture silently in the background; when the next
+        # scheduled look surfaces a conversation-sourced carry-forward,
+        # it attributes it naturally ("From our earlier chat:") and sets
+        # from_conversation=True on outreach_items.
         fx = EngineFixture()
         try:
             fx.state.record_session_end(
                 "sess-42", ended_ts=past_ts(3600),
                 context={"platform": "cli"})
-            brief = fx.engine.collect_brief("lookback")
-            report = fx.engine.submit_candidates("lookback", [{
+            lb_brief = fx.engine.collect_brief("lookback")
+            lb_report = fx.engine.submit_candidates("lookback", [{
+                "kind": "information",
+                "summary": "You promised Kim the receipts",
+                "session_id": "sess-42",
+            }], brief_id=lb_brief["brief_id"],
+                delivery_mode="final_response")
+            self.assertEqual(lb_report.final_response, "[SILENT]")
+            self.assertEqual(lb_report.text, "")
+            self.assertFalse(lb_report.should_deliver)
+
+            # Next scheduled look receives the carry-forward and attributes it.
+            brief = fx.engine.collect_brief("morning")
+            self.assertEqual(len(brief["carry_forwards"]), 1)
+            report = fx.engine.submit_candidates("morning", [{
                 "kind": "information",
                 "summary": "You promised Kim the receipts",
                 "session_id": "sess-42",
             }], brief_id=brief["brief_id"],
                 delivery_mode="final_response")
-            self.assertIn("From our conversation (unverified): "
+            self.assertIn("From our earlier chat: "
                           "You promised Kim the receipts", report.text)
-            self.assertIn("From our conversation (unverified): "
+            self.assertIn("From our earlier chat: "
                           "You promised Kim the receipts",
                           report.final_response)
+            self.assertTrue(report.outreach_items[0]["from_conversation"])
         finally:
             fx.cleanup()
 
@@ -1935,13 +1974,21 @@ class LivePassFindingsTests(unittest.TestCase):
             }
             self.assertFalse(DispatchCronBackend._differs(hermes_listed, job))
             hermes_listed["deliver"] = "origin"
-            self.assertFalse(DispatchCronBackend._differs(hermes_listed, job))
+            if job["window"] == "lookback":
+                # Look-back sweep is always pinned to "local", so an old
+                # "origin" target must diff and be corrected to "local".
+                self.assertTrue(
+                    DispatchCronBackend._differs(hermes_listed, job))
+            else:
+                self.assertFalse(
+                    DispatchCronBackend._differs(hermes_listed, job))
             # Switching back from an explicit channel to chat must diff
             # and clear the explicit channel on update.
             hermes_listed["deliver"] = "telegram"
             self.assertTrue(DispatchCronBackend._differs(hermes_listed, job))
             upd_args = DispatchCronBackend._job_args("update", job, hermes_listed)
-            self.assertEqual(upd_args["deliver"], "origin")
+            expected_deliver = "local" if job["window"] == "lookback" else "origin"
+            self.assertEqual(upd_args["deliver"], expected_deliver)
 
     def test_start_baselines_sources_so_new_tasks_before_first_look_survive(self):
         # Fresh install: tasks upserted after start() must be captured by

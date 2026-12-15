@@ -129,7 +129,10 @@ class TriggerTests(unittest.TestCase):
                      delivery_route="channel",
                      delivery_channel="telegram")
         jobs = desired_jobs(cfg)
-        self.assertTrue(all(j["deliver"] == "telegram" for j in jobs))
+        scheduled = [j for j in jobs if j["window"] != "lookback"]
+        lookback = [j for j in jobs if j["window"] == "lookback"][0]
+        self.assertTrue(all(j["deliver"] == "telegram" for j in scheduled))
+        self.assertEqual(lookback["deliver"], "local")
 
     def test_manifest_backend_writes_jobs(self):
         with tempfile.TemporaryDirectory() as tmp:

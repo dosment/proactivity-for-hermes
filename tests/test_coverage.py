@@ -124,15 +124,15 @@ class CoverageNoteTests(unittest.TestCase):
         self.fx.cleanup()
 
     def _coverage_msgs(self):
-        return [t for t, _c in self.fx.transport.sent if "Coverage:" in t]
+        return [t for t, _c in self.fx.transport.sent if "Just so you know," in t]
 
     def test_note_fires_once_even_on_an_otherwise_silent_look(self):
         report = self.fx.engine.run_look("morning")
         self.assertEqual(report.coverage_notes, ["slack"])
         text = self.fx.transport.sent[-1][0]
-        self.assertIn("Coverage: Slack sees 1 channel the bot is in: "
-                      "#sales.", text)
-        self.assertIn("It cannot see DMs", text)
+        self.assertIn("Just so you know, Slack can see 1 channel the bot is in: "
+                      "#sales", text)
+        self.assertIn("can't see DMs", text)
         for window in ("afternoon", "evening", "morning"):
             self.fx.engine.run_look(window)
         self.assertEqual(len(self._coverage_msgs()), 1)
@@ -145,8 +145,8 @@ class CoverageNoteTests(unittest.TestCase):
         report = self.fx.engine.run_look("afternoon")
         self.assertEqual(report.coverage_notes, ["hubspot"])
         text = self.fx.transport.sent[-1][0]
-        self.assertIn("HubSpot sees", text)
-        self.assertNotIn("Slack sees", text)
+        self.assertIn("HubSpot can see", text)
+        self.assertNotIn("Slack can see", text)
 
     def test_not_on_urgent_or_lookback(self):
         for window in ("urgent", "lookback"):
@@ -179,7 +179,7 @@ class CoverageNoteTests(unittest.TestCase):
             "morning", [], brief_id=brief["brief_id"],
             delivery_mode="final_response")
         out = self.fx.engine.finalize_report(report.report_id)
-        self.assertIn("Coverage: Slack", out["final_response"])
+        self.assertIn("Slack can see", out["final_response"])
 
 
 class StatusCoverageTests(unittest.TestCase):

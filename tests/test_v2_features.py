@@ -361,8 +361,9 @@ class OneTapApprovalTests(unittest.TestCase):
                 }], brief_id=brief["brief_id"],
                     delivery_mode="final_response")
                 pid = report.decisions[0]
-                self.assertIn(f"(#{pid})", report.final_response)
-                self.assertIn(f"/proactivity approve {pid}", report.final_response)
+                self.assertIn("Email landlord", report.final_response)
+                self.assertNotIn("/proactivity approve", report.final_response)
+                self.assertEqual(report.outreach_items[0]["pending_id"], pid)
 
                 # Approve directly via slash command: returns plain text
                 # (never raw tool JSON), queues execution if inject_message

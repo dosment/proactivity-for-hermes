@@ -47,8 +47,10 @@ class PendingLifecycleTests(unittest.TestCase):
         pid = self._park(event())
         report = self.fx.engine.run_look("morning")
         self.assertEqual(report.reminded, [pid])
-        self.assertIn(f"Reminder (#{pid}): Confirm the call",
-                      self._sent()[-1])
+        self.assertIn("Checking back in (due", self._sent()[-1])
+        self.assertIn("Confirm the call", self._sent()[-1])
+        self.assertEqual(report.outreach_items[0]["type"], "reminder")
+        self.assertEqual(report.outreach_items[0]["pending_id"], pid)
         # Inside the 48h cooldown: quiet.
         report = self.fx.engine.run_look("afternoon")
         self.assertEqual(report.reminded, [])
@@ -79,8 +81,9 @@ class PendingLifecycleTests(unittest.TestCase):
                          "deadline_passed")
         events = [r["event"] for r in self.fx.state.run_log()]
         self.assertIn("pending_expired", events)
-        self.assertIn("1 earlier decision expired unanswered",
+        self.assertIn("Letting go of an older item",
                       self._sent()[-1])
+        self.assertIn("Confirm the call", self._sent()[-1])
         history = self.fx.state.list_look_history()
         self.assertEqual(history[-1]["expired_ids"], [pid])
 
@@ -102,9 +105,9 @@ class PendingLifecycleTests(unittest.TestCase):
             self._park(event(sid, starts_in=-5 * 86400))
         self.fx.engine.run_look("morning")
         text = self._sent()[-1]
-        self.assertIn("3 earlier decisions expired unanswered", text)
-        self.assertEqual(text.count("expired unanswered"), 1)
-        self.assertEqual(len(text.strip().splitlines()), 2)  # header + 1
+        self.assertIn("Letting go of 3 older items", text)
+        self.assertEqual(text.count("Letting go of"), 1)
+        self.assertEqual(len(text.strip().splitlines()), 1)
 
     def test_changed_evidence_is_not_reraised_verbatim(self):
         pid = self._park(event(title="Call at 3pm"))
@@ -171,7 +174,8 @@ class PendingLifecycleTests(unittest.TestCase):
             (time.time() - 30 * 3600, pid))
         report = self.fx.engine.run_look("morning")
         self.assertEqual(report.reminded, [pid])
-        self.assertIn("parked with no deadline set", self._sent()[-1])
+        self.assertIn("still waiting on you", self._sent()[-1])
+        self.assertIn("Draft a note to a contact", self._sent()[-1])
         # Weekly cadence for undated items: quiet the next look and at 3d,
         # resurfaces again after 7d.
         report = self.fx.engine.run_look("afternoon")
@@ -192,7 +196,8 @@ class PendingLifecycleTests(unittest.TestCase):
         pid = self._park(item, summary="Confirm the undated call")
         report = self.fx.engine.run_look("morning")
         self.assertEqual(report.reminded, [pid])
-        self.assertIn("parked with no deadline set", self._sent()[-1])
+        self.assertIn("still waiting on you", self._sent()[-1])
+        self.assertIn("Confirm the undated call", self._sent()[-1])
 
     def test_muted_undated_decision_expires_silently_at_ttl(self):
         pid = self.fx.state.add_pending(
@@ -335,9 +340,12 @@ class PendingLifecycleTests(unittest.TestCase):
         report = self.fx.engine.submit_candidates(
             "morning", [], brief_id=brief["brief_id"],
             delivery_mode="final_response")
-        self.assertIn(f"Reminder (#{pid})", report.final_response)
+        self.assertIn("Checking back in (due", report.final_response)
+        self.assertIn("Confirm the call", report.final_response)
         out = self.fx.engine.finalize_report(report.report_id)
-        self.assertIn(f"Reminder (#{pid})", out["final_response"])
+        self.assertIn("Checking back in (due", out["final_response"])
+        self.assertIn("Confirm the call", out["final_response"])
+        self.assertEqual(out["outreach_items"][0]["pending_id"], pid)
 
 
 class PendingMigrationTests(unittest.TestCase):

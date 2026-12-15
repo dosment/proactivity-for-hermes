@@ -479,3 +479,40 @@ in-turn proactivity, and prepared-work artifact materialization.
   delivery and `ctx.post_message` are text/file-path surfaces (not rich
   hosted cards/spaces), so materializing real markdown files on disk and
   linking their paths is the honest native equivalent.
+
+## 16. Silent background look-backs & natural conversational outreach
+
+Live usage showed two UX problems with the v1/v2 delivery model:
+1. Delivering look-backs immediately into chat/channels made every idle
+   conversation trigger a separate mid-day ping (and on Desktop `origin`
+   routing, hijacked whichever tab had registered the cron jobs, creating
+   a self-feeding look-back loop).
+2. Forcing scheduled looks to paste Python-formatted bullet logs verbatim
+   (`Proactivity morning look:\n- From our conversation (unverified):
+   Decision needed (#1): ... (reply, or /proactivity approve 1 / decline
+   1)`) read like automated system logs rather than a personal assistant
+   reaching out.
+
+Changes:
+- **Silent background look-backs.** `proactivity-lookback-sweep` is now
+  always `deliver: "local"` with `attach_to_session: False` regardless of
+  `delivery_route`, and `LookEngine._finish_silent_lookback` always
+  returns `[SILENT]` without calling the delivery router. Permitted
+  actions still execute quietly via `execute_actions`; parked decisions
+  are saved in `pending_actions` with `awaiting_first_surface = 1` so the
+  next scheduled look introduces them immediately (without waiting 24h or
+  counting as a reminder); non-action carry-forwards are queued in
+  `lookback_notes` and supplied in `brief["carry_forwards"]` for the next
+  scheduled look to weigh against live sources. Look-back briefs also
+  include `pending_decisions` so the judge does not duplicate already
+  parked items.
+- **Natural agent outreach.** All deterministic gates stay in code, and
+  `submit_candidates` / `finalize_report` return `should_deliver` plus
+  structured `outreach_items` (and clean prose fallback with no headers,
+  bullet logs, ID tags, `(unverified)` labels, or slash-command footers).
+  Scheduled/urgent cron prompts and `SKILL.md` instruct the agent to
+  return `[SILENT]` when `should_deliver` is false, and otherwise write a
+  short, natural direct message in its own voice covering only the
+  approved `outreach_items`. Delivery routing (`delivery_route` /
+  `delivery_channel`) remains completely platform-agnostic (`slack:...`,
+  `telegram`, `discord:...`, `inbox`, etc.).

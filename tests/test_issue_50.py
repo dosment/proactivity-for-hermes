@@ -238,10 +238,9 @@ class PreparedArtifactsTests(unittest.TestCase):
                 self.assertTrue(art.exists())
                 self.assertEqual(art.parent, base / "artifacts")
                 self.assertIn("Milestone A", art.read_text(encoding="utf-8"))
-                self.assertIn(f"[artifact: {art}]", rep.text)
-                self.assertIn(f"[artifact: {art}]", rep.final_response)
+                self.assertIn(f"(Saved to {art})", rep.text)
+                self.assertIn(f"(Saved to {art})", rep.final_response)
                 # Issue #52: inline preview appears in delivered text
-                self.assertIn("Preview:", rep.text)
                 self.assertIn("Milestone A", rep.text)
                 self.assertIn("Milestone B", rep.final_response)
                 self.assertEqual(
@@ -277,10 +276,11 @@ class PreparedArtifactsTests(unittest.TestCase):
                 self.assertTrue(state.transition_pending_status(
                     pid, "approved", "done"))
                 final = engine.finalize_report(rep.report_id)
-                self.assertIn("Done: Drafted kickoff memo", final["final_response"])
-                self.assertIn(f"[artifact: {art}]", final["final_response"])
-                self.assertIn("Preview:", final["final_response"])
+                self.assertIn("Took care of this: Drafted kickoff memo",
+                              final["final_response"])
+                self.assertIn(f"(Saved to {art})", final["final_response"])
                 self.assertIn("Prepared body text.", final["final_response"])
+                self.assertEqual(final["outreach_items"][0]["type"], "executed")
             finally:
                 state.close()
 
