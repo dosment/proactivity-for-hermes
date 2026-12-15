@@ -510,26 +510,33 @@ class LookEngine:
         the 48h dated cadence). At the TTL it expires only if it has
         been reminded and that reminder has had the deadline grace to
         be answered; a never-reminded item is reminded instead of
-        expired, however old it is.
+        expired, however old it is. A decision whose topic was later
+        muted via the never list never reminds and expires silently at
+        the TTL so it does not rot in pending_actions.
         """
         now = time.time()
         last = entry.get("last_reminded_ts")
         reminded = int(entry.get("remind_count") or 0) > 0
-        if age >= PENDING_TTL and reminded and last is not None \
-                and now - float(last) >= PENDING_DEADLINE_GRACE:
-            expiries.append({"entry": entry, "reason": "ttl"})
-            return
-        if age < PENDING_REMIND_AFTER:
-            return
-        if last is not None and \
-                now - float(last) < PENDING_UNDATED_REMIND_COOLDOWN \
-                and age < PENDING_TTL:
-            return
         text = " ".join([
             entry["summary"],
             str((entry.get("action") or {}).get("description", "")),
         ])
-        if self.preferences.blocked_by(text) is not None:
+        blocked = self.preferences.blocked_by(text) is not None
+        if age >= PENDING_TTL:
+            if blocked:
+                expiries.append({"entry": entry, "reason": "ttl",
+                                 "silent": True})
+                return
+            if reminded and last is not None \
+                    and now - float(last) >= PENDING_DEADLINE_GRACE:
+                expiries.append({"entry": entry, "reason": "ttl"})
+                return
+        if blocked:
+            return
+        if age < PENDING_REMIND_AFTER:
+            return
+        if last is not None and \
+                now - float(last) < PENDING_UNDATED_REMIND_COOLDOWN:
             return
         reminders.append({"entry": entry, "deadline": None, "when": None})
 
@@ -551,42 +558,62 @@ class LookEngine:
         tz = self._display_tz()
         for entry in self.state.list_pending()[:PENDING_REVIEW_LIMIT]:
             age = now - float(entry["created_ts"])
-            if not entry.get("evidence"):
-                self._review_undated(entry, age, reminders, expiries)
-                continue
-            check = check_pending_evidence(self.adapters, self.state, entry)
-            if check.status == "unavailable":
-                continue
-            if check.status == "no_adapter":
-                self._review_undated(entry, age, reminders, expiries)
-                continue
-            if check.status in ("gone", "completed"):
-                expiries.append({"entry": entry, "reason": check.status})
-                continue
-            if check.status == "changed":
-                expiries.append({"entry": entry,
-                                 "reason": "evidence_changed"})
-                continue
-            deadline = _deadline_of(check.items, tz=self._tz)
-            if deadline is None and entry.get("deadline_ts") is not None:
+            user_deadline = (
+                float(entry["deadline_ts"])
+                if entry.get("deadline_user_set")
+                and entry.get("deadline_ts") is not None
+                else None
+            )
+            evidence_deadline = None
+            if entry.get("evidence"):
+                check = check_pending_evidence(
+                    self.adapters, self.state, entry)
+                if check.status == "unavailable":
+                    continue
+                if check.status in ("gone", "completed"):
+                    expiries.append({"entry": entry, "reason": check.status})
+                    continue
+                if check.status == "changed":
+                    expiries.append({"entry": entry,
+                                     "reason": "evidence_changed"})
+                    continue
+                if check.status == "ok":
+                    evidence_deadline = _deadline_of(
+                        check.items, tz=self._tz)
+            # Precedence: explicit user-set deadline > live evidence
+            # deadline > stored deadline_ts (including evidence-free or
+            # no_adapter rows).
+            if user_deadline is not None:
+                deadline = user_deadline
+            elif evidence_deadline is not None:
+                deadline = evidence_deadline
+            elif entry.get("deadline_ts") is not None:
                 deadline = float(entry["deadline_ts"])
+            else:
+                deadline = None
             if deadline is None:
                 self._review_undated(entry, age, reminders, expiries)
                 continue
+            text = " ".join([
+                entry["summary"],
+                str((entry.get("action") or {}).get("description", "")),
+            ])
+            blocked = self.preferences.blocked_by(text) is not None
             if now > deadline + PENDING_DEADLINE_GRACE:
-                expiries.append({"entry": entry,
-                                 "reason": "deadline_passed"})
+                expiries.append({"entry": entry, "reason": "deadline_passed",
+                                 "silent": blocked})
+                continue
+            if blocked:
                 continue
             last = entry.get("last_reminded_ts")
-            if deadline - now <= horizon and age >= PENDING_REMIND_AFTER \
+            # A user-requested reminder time (e.g. "ask me tomorrow
+            # morning") fires when its window arrives without waiting
+            # for the 24h minimum age.
+            min_age_ok = (user_deadline is not None
+                          or age >= PENDING_REMIND_AFTER)
+            if deadline - now <= horizon and min_age_ok \
                     and (last is None
                          or now - float(last) >= PENDING_REMIND_COOLDOWN):
-                text = " ".join([
-                    entry["summary"],
-                    str((entry.get("action") or {}).get("description", "")),
-                ])
-                if self.preferences.blocked_by(text) is not None:
-                    continue
                 reminders.append({"entry": entry, "deadline": deadline,
                                   "when": source_health._when(deadline, tz)})
         return reminders, expiries
@@ -1377,8 +1404,9 @@ class LookEngine:
             line = self._reminder_line(rem)
             lines.append(line)
             report_entries.append({"type": "static", "text": line})
-        if expiries:
-            line = self._expiry_line(expiries)
+        visible_expiries = [e for e in expiries if not e.get("silent")]
+        if visible_expiries:
+            line = self._expiry_line(visible_expiries)
             lines.append(line)
             report_entries.append({"type": "static", "text": line})
 

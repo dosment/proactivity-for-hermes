@@ -206,9 +206,13 @@ will not send): a decision with a deadline is reminded inside the
 lookahead window; a decision with no deadline (with or without
 evidence) is reminded once it is a day old and then at most weekly,
 and it never expires unreminded. If the user says they will decide
-"when it pings me", say which of those applies; if neither timing
-works for them, ask for a deadline and store it on the pending row
-instead of leaving the impression of an ad-hoc ping.
+"when it pings me", say which of those applies. If they ask for a
+specific time or day ("ping me Friday", "ask me tomorrow morning"),
+or neither default timing fits, convert it to an ISO date or datetime
+(`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM` in the user's local timezone) and
+call `proactivity_resolve_pending` with `decision: "set_deadline"` and
+`deadline` (pass `"off"` to clear a deadline back to the undated
+cadence) instead of leaving the impression of an ad-hoc ping.
 
 Parked actions appear in `proactivity_list_pending`. When the user
 approves or declines one in conversation, call

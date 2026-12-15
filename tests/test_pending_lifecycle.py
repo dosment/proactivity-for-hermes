@@ -127,7 +127,9 @@ class PendingLifecycleTests(unittest.TestCase):
     def test_evidence_free_decisions_expire_after_ttl(self):
         # Muse parity: an undated decision past the TTL expires only
         # after it has actually been reminded and given a grace window
-        # to answer. A never-reminded item is reminded, not expired.
+        # to answer. A never-reminded item is reminded, not expired, and
+        # intervening looks inside the 48h grace window stay quiet
+        # instead of re-reminding and resetting the clock forever.
         pid = self.fx.state.add_pending(
             "save_memory", "Remember the gate code",
             {"category": "save_memory", "description": "save it"})
@@ -139,6 +141,18 @@ class PendingLifecycleTests(unittest.TestCase):
         report = self.fx.engine.run_look("morning")
         self.assertEqual(report.expired, [])
         self.assertEqual(report.reminded, [pid])
+        first_reminded = self.fx.state.get_pending(pid)["last_reminded_ts"]
+        # Intervening looks during the 48h grace window must not spam
+        # or overwrite last_reminded_ts.
+        self.fx.state._conn.execute(
+            "UPDATE pending_actions SET last_reminded_ts = ?",
+            (time.time() - 6 * 3600,))
+        mid = self.fx.engine.run_look("afternoon")
+        self.assertEqual(mid.reminded, [])
+        self.assertEqual(mid.expired, [])
+        self.assertNotEqual(
+            self.fx.state.get_pending(pid)["last_reminded_ts"], first_reminded)
+        self.assertEqual(self.fx.state.get_pending(pid)["remind_count"], 1)
         self.fx.state._conn.execute(
             "UPDATE pending_actions SET last_reminded_ts = ?",
             (time.time() - 49 * 3600,))
@@ -158,9 +172,18 @@ class PendingLifecycleTests(unittest.TestCase):
         report = self.fx.engine.run_look("morning")
         self.assertEqual(report.reminded, [pid])
         self.assertIn("parked with no deadline set", self._sent()[-1])
-        # Weekly cadence for undated items: quiet the next look.
+        # Weekly cadence for undated items: quiet the next look and at 3d,
+        # resurfaces again after 7d.
         report = self.fx.engine.run_look("afternoon")
         self.assertEqual(report.reminded, [])
+        self.fx.state._conn.execute(
+            "UPDATE pending_actions SET last_reminded_ts = ? WHERE id = ?",
+            (time.time() - 3 * 86400, pid))
+        self.assertEqual(self.fx.engine.run_look("morning").reminded, [])
+        self.fx.state._conn.execute(
+            "UPDATE pending_actions SET last_reminded_ts = ? WHERE id = ?",
+            (time.time() - 8 * 86400, pid))
+        self.assertEqual(self.fx.engine.run_look("morning").reminded, [pid])
 
     def test_undated_evidence_decision_resurfaces(self):
         item = Item(source="fake", source_id="e9", timestamp=2000.0,
@@ -170,6 +193,73 @@ class PendingLifecycleTests(unittest.TestCase):
         report = self.fx.engine.run_look("morning")
         self.assertEqual(report.reminded, [pid])
         self.assertIn("parked with no deadline set", self._sent()[-1])
+
+    def test_muted_undated_decision_expires_silently_at_ttl(self):
+        pid = self.fx.state.add_pending(
+            "send_message", "Send HOA update",
+            {"category": "send_message", "description": "HOA note"})
+        self.fx.preferences.never_about.append("HOA")
+        self.fx.state._conn.execute(
+            "UPDATE pending_actions SET created_ts = ? WHERE id = ?",
+            (time.time() - 30 * 3600, pid))
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.reminded, [])
+        self.assertEqual(self._sent(), [])
+        # Past TTL it expires cleanly without leaking the muted topic.
+        self.fx.state._conn.execute(
+            "UPDATE pending_actions SET created_ts = ? WHERE id = ?",
+            (time.time() - 22 * 86400, pid))
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.expired, [pid])
+        self.assertEqual(self.fx.state.get_pending(pid)["status"], "expired")
+        self.assertEqual(self._sent(), [])
+
+    def test_user_deadline_on_evidence_free_decision_is_honored(self):
+        pid = self.fx.state.add_pending(
+            "send_message", "Follow up on proposal",
+            {"category": "send_message", "description": "Send email"})
+        # Far-out custom deadline suppresses the 24h undated cadence.
+        self.assertTrue(self.fx.state.set_pending_deadline(
+            pid, time.time() + 5 * 86400))
+        self.fx.state._conn.execute(
+            "UPDATE pending_actions SET created_ts = ? WHERE id = ?",
+            (time.time() - 30 * 3600, pid))
+        self.assertEqual(self.fx.engine.run_look("morning").reminded, [])
+        # Near custom deadline fires even on a freshly parked decision
+        # (< 24h old), using dated wording.
+        fresh = self.fx.state.add_pending(
+            "send_message", "Ping tomorrow morning",
+            {"category": "send_message", "description": "Send email"})
+        self.assertTrue(self.fx.state.set_pending_deadline(
+            fresh, time.time() + 12 * 3600))
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.reminded, [fresh])
+        self.assertIn("due ", self._sent()[-1])
+        self.assertNotIn("parked with no deadline set", self._sent()[-1])
+        # Past deadline + 48h grace expires as deadline_passed.
+        self.assertTrue(self.fx.state.set_pending_deadline(
+            fresh, time.time() - 72 * 3600))
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.expired, [fresh])
+        self.assertEqual(
+            self.fx.state.get_pending(fresh)["expired_reason"],
+            "deadline_passed")
+
+    def test_user_deadline_overrides_evidence_deadline_and_still_verifies(self):
+        item = event("e10", starts_in=12 * 3600, title="Review deck")
+        pid = self._park(item, summary="Approve deck review")
+        # Snoozing past the lookahead horizon suppresses today's reminder.
+        self.assertTrue(self.fx.state.set_pending_deadline(
+            pid, time.time() + 5 * 86400))
+        self.assertEqual(self.fx.engine.run_look("morning").reminded, [])
+        # Underlying completion still expires the snoozed decision.
+        self.adapter.set_item(
+            event("e10", starts_in=12 * 3600, status="done",
+                  title="Review deck"))
+        report = self.fx.engine.run_look("morning")
+        self.assertEqual(report.expired, [pid])
+        self.assertEqual(
+            self.fx.state.get_pending(pid)["expired_reason"], "completed")
 
     def test_dry_run_and_failed_delivery_change_nothing(self):
         fx = EngineFixture(dry_run=True)
@@ -271,6 +361,7 @@ class PendingMigrationTests(unittest.TestCase):
                 row = store.get_pending(1)
                 self.assertEqual(row["remind_count"], 0)
                 self.assertIsNone(row["last_reminded_ts"])
+                self.assertEqual(row["deadline_user_set"], 0)
                 store.close()
             store = StateStore(db)
             self.assertTrue(store.expire_pending(1, "ttl"))
@@ -290,6 +381,58 @@ class PendingListTests(unittest.TestCase):
                 rows = json.loads(rt.tool_list_pending({}))["pending"]
                 self.assertEqual(rows[0]["age"], "0h")
                 self.assertTrue(rows[0]["deadline"].endswith("UTC"))
+            finally:
+                rt.close()
+
+    def test_set_deadline_via_tool_and_slash_command(self):
+        from proactivity.config import Config
+        from proactivity.runtime import PluginRuntime
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = PluginRuntime(
+                ctx=None,
+                config=Config(data_dir=Path(tmp), timezone="UTC"))
+            try:
+                pid = rt.state.add_pending(
+                    "send_message", "Send note",
+                    {"category": "send_message", "description": "Send it"})
+                res = json.loads(rt.tool_resolve_pending({
+                    "id": pid,
+                    "decision": "set_deadline",
+                    "deadline": "2027-01-15T09:00",
+                }))
+                self.assertEqual(res["status"], "pending")
+                self.assertEqual(res["deadline"], "2027-01-15 09:00 UTC")
+                row = rt.state.get_pending(pid)
+                self.assertEqual(row["deadline_user_set"], 1)
+                self.assertIsNotNone(row["deadline_ts"])
+
+                # Slash command updates and clears deadline.
+                res = json.loads(rt.command_proactivity(
+                    f"deadline {pid} 2027-01-20"))
+                self.assertEqual(res["deadline"], "2027-01-20 00:00 UTC")
+                res = json.loads(rt.command_proactivity(
+                    f"deadline {pid} off"))
+                self.assertIsNone(res["deadline"])
+                self.assertEqual(
+                    rt.state.get_pending(pid)["deadline_user_set"], 0)
+
+                # Invalid deadline is rejected cleanly.
+                bad = json.loads(rt.tool_resolve_pending({
+                    "id": pid,
+                    "decision": "set_deadline",
+                    "deadline": "not-a-date",
+                }))
+                self.assertIn("error", bad)
+
+                # Non-pending row refuses set_deadline.
+                rt.tool_resolve_pending({"id": pid, "decision": "decline"})
+                refused = json.loads(rt.tool_resolve_pending({
+                    "id": pid,
+                    "decision": "set_deadline",
+                    "deadline": "2027-01-20",
+                }))
+                self.assertIn("error", refused)
+                self.assertEqual(refused["status"], "declined")
             finally:
                 rt.close()
 

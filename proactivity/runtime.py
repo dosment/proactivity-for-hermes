@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from .adapters import build_adapters
+from .adapters.tasks_local import parse_due_timestamp
 from .config import Config
 from .delivery import DeliveryRouter, hermes_transport
 from .gates import (check_pending_evidence, normalize_category,
@@ -501,6 +502,32 @@ class PluginRuntime:
             return None
         return check.detail
 
+    def _parse_deadline(self, raw) -> tuple[bool, Optional[float]]:
+        """Parse a user-supplied deadline into epoch seconds.
+
+        Returns (ok, ts). Empty/'off'/'none'/'clear' clears the deadline
+        (True, None). Accepts ISO dates/datetimes (in local/configured tz)
+        or positive epoch seconds. Returns (False, None) on invalid input.
+        """
+        if raw is None:
+            return True, None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            return (True, val) if val > 0 else (False, None)
+        text = str(raw).strip()
+        if not text or text.lower() in ("off", "none", "clear"):
+            return True, None
+        ts = parse_due_timestamp(text, tz=self.config.timezone)
+        if ts is not None:
+            return True, ts
+        try:
+            val = float(text)
+            if val > 0:
+                return True, val
+        except ValueError:
+            pass
+        return False, None
+
     def tool_resolve_pending(self, params: dict) -> str:
         """Record the user's decision on a parked action.
 
@@ -594,6 +621,34 @@ class PluginRuntime:
                              f"it is {cur_status}, not approved or running",
                     "status": cur_status})
             return _json({"id": pending_id, "status": decision})
+        if decision == "set_deadline":
+            if status != "pending":
+                return _json({
+                    "error": f"cannot set deadline on action #{pending_id}: "
+                             f"it is already {status}",
+                    "status": status})
+            ok, deadline_ts = self._parse_deadline(params.get("deadline"))
+            if not ok:
+                return _json({
+                    "error": "invalid deadline: pass an ISO date/time "
+                             "(YYYY-MM-DD or YYYY-MM-DDTHH:MM) or 'off' "
+                             "to clear"})
+            if not self.state.set_pending_deadline(pending_id, deadline_ts):
+                current = self.state.get_pending(pending_id)
+                cur_status = current["status"] if current else status
+                return _json({
+                    "error": f"cannot set deadline on action #{pending_id}: "
+                             f"it is already {cur_status}",
+                    "status": cur_status})
+            iso = self._iso(deadline_ts)
+            self.state.log("info", "pending_deadline_set",
+                           f"#{pending_id}: {iso or 'cleared'}")
+            return _json({
+                "id": pending_id,
+                "status": "pending",
+                "deadline": iso,
+                "deadline_ts": deadline_ts,
+            })
         return _json({"error": f"unknown decision: {decision}"})
 
     # Operations a parked update_preference may apply. Only adding or
@@ -1011,6 +1066,17 @@ class PluginRuntime:
                     return _json({"error": "Usage: /proactivity decline <id>"})
                 return self.tool_resolve_pending(
                     {"id": int(rest.strip()), "decision": "decline"})
+            if cmd == "deadline":
+                dl_parts = rest.strip().split(maxsplit=1)
+                if len(dl_parts) != 2 or not dl_parts[0].isdigit():
+                    return _json({
+                        "error": "Usage: /proactivity deadline <id> "
+                                 "<YYYY-MM-DD|YYYY-MM-DDTHH:MM|off>"})
+                return self.tool_resolve_pending({
+                    "id": int(dl_parts[0]),
+                    "decision": "set_deadline",
+                    "deadline": dl_parts[1],
+                })
             if cmd == "log":
                 period = rest.strip() or "week"
                 out = json.loads(self.tool_activity_log({"period": period}))
@@ -1081,7 +1147,8 @@ class PluginRuntime:
         except Exception as exc:
             return _json({"error": str(exc)})
         return ("Usage: /proactivity [status|pending|decide|approve <id>|"
-                "decline <id>|log [today|week]|permits|"
+                "decline <id>|deadline <id> <YYYY-MM-DD|off>|"
+                "log [today|week]|permits|"
                 "feedback <id> <handled|not_useful|useful|never> [topic]|"
                 "undo [id]|autotune <soft|ask|off>|"
                 "goal <text>|ungoal <text>|never <topic>|tell <topic>|"

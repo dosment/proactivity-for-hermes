@@ -128,14 +128,21 @@ each look (what matters, what to prepare, what to leave alone).
 - **Decisions do not rot.** Each scheduled look reviews undecided
   decisions after re-checking their evidence. One whose deadline is
   inside the look-ahead horizon (at least 24 hours), parked for over
-  24 hours, is re-surfaced as `Reminder (#<id>): ...`, at most once per
-  48 hours (reminders count toward the `low` volume cap). A decision
-  expires when its item is gone, completed, or changed (the changed
-  item is re-briefed through the normal poll, so nothing is re-raised
-  in its old form), 48 hours after its deadline, or after 21 days with
-  no deadline. Expiries are announced in one aggregated line per look
-  and logged; an unreachable source never expires anything.
-  `/proactivity pending` shows each decision's age and deadline.
+  24 hours (or right away when the user set a custom reminder time),
+  is re-surfaced as `Reminder (#<id>): ...`, at most once per 48 hours
+  (reminders count toward the `low` volume cap). An undated parked
+  decision (with or without evidence) resurfaces after 24 hours and
+  then at most weekly, and never expires unreminded (at 21 days it
+  expires only after a reminder plus a 48-hour grace period; topics
+  later added to the never list expire silently at 21 days). You can
+  also set or clear a reminder deadline on any pending decision
+  conversationally or via `/proactivity deadline <id> <YYYY-MM-DD|off>`.
+  A decision also expires when its item is gone, completed, or changed
+  (the changed item is re-briefed through the normal poll, so nothing
+  is re-raised in its old form), or 48 hours after its deadline.
+  Expiries are announced in one aggregated line per look and logged;
+  an unreachable source never expires anything. `/proactivity pending`
+  shows each decision's age and deadline.
 
 ## Install
 
@@ -368,7 +375,7 @@ directory to override defaults:
 ## Steering it in conversation
 
 - `/proactivity status`, `/proactivity pending`, `/proactivity decide`
-- `/proactivity approve <id>`, `/proactivity decline <id>`
+- `/proactivity approve <id>`, `/proactivity decline <id>`, `/proactivity deadline <id> <YYYY-MM-DD|off>`
 - `/proactivity log [today|week]`, `/proactivity permits`
 - `/proactivity feedback <delivered_id> <handled|not_useful|useful|never> [topic]`
 - `/proactivity undo [id]`, `/proactivity autotune <soft|ask|off>`
@@ -390,7 +397,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-300 tests, all passing. The suite covers dedupe and watermark
+306 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,
