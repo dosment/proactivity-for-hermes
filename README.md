@@ -75,9 +75,10 @@ each look (what matters, what to prepare, what to leave alone).
   and feedback (`handled`, `not_useful`, `useful`, `never`) is counted
   per topic in code. When one topic collects 3+ `not_useful` marks in
   30 days (and more than `useful` marks), the next scheduled look that
-  is sending something anyway adds it to `## Less about` and says so:
-  "Tuned: fewer hubspot ticket updates items (4 marked not useful in
-  30 days). Reply 'undo' to reverse." Less-about topics are
+  is sending something anyway adds it to `## Less about` and lets you
+  know ("I'll bring up less about hubspot ticket updates going forward
+  (4 marked not useful in 30 days) — just say undo if you'd rather keep
+  seeing it."). Less-about topics are
   deprioritised, not blocked: below `high`, pure information on them
   is dropped, and anything with a deadline, decision, action or goal
   link is ranked last. Auto-tuned entries lapse after 60 days without
@@ -105,7 +106,7 @@ each look (what matters, what to prepare, what to leave alone).
   watched channels by name, and that DMs, uninvited channels and
   outside @mentions are invisible; HubSpot: objects and owner filter;
   MCP/tool sources: the server and list tool). The first scheduled
-  look after a source is added carries a one-time `Coverage:` line
+  look after a source is added carries a one-time coverage note
   for it (sent on its own if the look is otherwise silent).
 - **Source health.** A broken source is not mistaken for a quiet one.
   Each scheduled look records whether every source polled, with a
@@ -136,7 +137,7 @@ each look (what matters, what to prepare, what to leave alone).
   decisions after re-checking their evidence. One whose deadline is
   inside the look-ahead horizon (at least 24 hours), parked for over
   24 hours (or right away when the user set a custom reminder time),
-  is re-surfaced as `Reminder (#<id>): ...`, at most once per 48 hours
+  is re-surfaced as a gentle check-in, at most once per 48 hours
   (reminders count toward the `low` volume cap). An undated parked
   decision (with or without evidence) resurfaces after 24 hours and
   then at most weekly, and never expires unreminded (at 21 days it
@@ -353,7 +354,7 @@ directory to override defaults:
   of you anywhere outside the watched channels. "Be proactive about
   Slack" means "about these channels". Status prints this boundary
   per source, and the first scheduled look after a source is added
-  carries a one-time `Coverage:` note saying the same.
+  carries a one-time coverage note saying the same.
 - **Native HubSpot (`adapters.hubspot`, service key):** Uses a HubSpot
   Private App access token from `HUBSPOT_ACCESS_TOKEN` (`token_env`).
   Watches `objects` (`["deals", "tasks"]`, optional `"tickets"`),
@@ -406,7 +407,7 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-316 tests, all passing. The suite covers dedupe and watermark
+321 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,

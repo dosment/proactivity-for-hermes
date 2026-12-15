@@ -307,19 +307,23 @@ or `off`.
 
 When the user reacts to a delivered item ("already handled that", "not
 useful", "more like this", "never tell me about HOA again"), call
-`proactivity_feedback` with the `delivered_id` and `handled`,
-`not_useful`, `useful`, or `never`. The delivered item's topic is used
-when you give none. When they ask "what did you do this week?", call
+`proactivity_activity_log` first and match against `recent_delivered`
+to find the item's `delivered_id`. If only one recent item clearly
+matches, call `proactivity_feedback` with that `delivered_id` and
+`handled`, `not_useful`, `useful`, or `never` (the item's own topic is
+used when you give none). If two or more recent delivered items could
+match an ambiguous reaction, ask a brief clarifying question before
+recording feedback. When they ask "what did you do this week?", call
 `proactivity_activity_log`.
 
 **Self-steering.** The plugin tunes itself from feedback patterns, in
 code: when one topic collects 3 or more `not_useful` marks in 30 days,
-a scheduled look adds it to `## Less about` and says so in a
-`Tuned: ...` line (or, with `auto_tune: ask`, parks it as a decision).
+a scheduled look adds it to `## Less about` and includes a brief tuning
+notice (or, with `auto_tune: ask`, parks it as a decision).
 A topic that keeps drawing `not_useful` after that is proposed for the
 never list as a decision; global or blocking changes are never applied
 without the user. When the user replies "undo" (or "put it back",
-"no, keep showing me those") after a `Tuned:` line, call
+"no, keep showing me those") right after a tuning notice, call
 `proactivity_undo_tune` (no id needed for the latest change). Do not
 propose `update_preference` decisions yourself from impressions; the
 plugin creates them from counted feedback.
