@@ -1229,6 +1229,7 @@ class LookEngine:
         surviving = passed_now + held_passed
         capped_items: list[Item] = []
         capped_sessions: set[str] = set()
+        capped_note_keys: set[tuple[str, str]] = set()
 
         # Issue #54: lapse expired auto-tunes first, so an entry past its
         # 60 days no longer suppresses anything on this look.
@@ -1331,6 +1332,8 @@ class LookEngine:
                     capped_items.extend(vc.candidate.evidence)
                     if not vc.candidate.evidence and vc.candidate.session_id:
                         capped_sessions.add(vc.candidate.session_id)
+                        norm_sum = " ".join(vc.candidate.summary.lower().split())
+                        capped_note_keys.add((vc.candidate.session_id, norm_sum))
                 ranked = ranked[:low_cap]
             surviving = ranked
 
@@ -1833,11 +1836,24 @@ class LookEngine:
                 for v in verdicts
                 if v.candidate.session_id
             }
+            delivered_note_keys = {
+                (v.candidate.session_id,
+                 " ".join(v.candidate.summary.lower().split()))
+                for v in verdicts
+                if v.candidate.session_id
+            }
             capped_only_sessions = capped_sessions - delivered_sessions
+            capped_only_notes = capped_note_keys - delivered_note_keys
+
+            def _note_capped(note: dict) -> bool:
+                sid = str(note.get("session_id") or "")
+                norm = " ".join(str(note.get("summary") or "").lower().split())
+                return ((sid, norm) in capped_only_notes
+                        or sid in capped_only_sessions)
+
             consumed_note_ids = [
                 c["id"] for c in carry_forwards
-                if c.get("id") is not None
-                and c.get("session_id") not in capped_only_sessions
+                if c.get("id") is not None and not _note_capped(c)
             ] + lookback_action_note_ids + blocked_action_note_ids
             if consumed_note_ids:
                 self.state.mark_lookback_notes_consumed(consumed_note_ids)
