@@ -44,10 +44,12 @@ build ignored the handle, so a scheduled look would have recorded
 its message as delivered while nothing reached the user.
 
 Fix: scheduled looks submit with `delivery_mode="final_response"`.
-The gated text comes back in the report's `final_response` field,
-the cron prompt tells the session to return it verbatim, and Hermes
-delivers the job's final response to its deliver target (`[SILENT]`
-sends nothing). A channel route sets that target at job creation.
+The gated items come back in the report (`should_deliver`, `outreach_items`,
+and clean prose fallback `final_response`), and Hermes delivers the cron
+job's final response to its deliver target (`[SILENT]` sends nothing).
+Initially the cron prompt required pasting `final_response` verbatim; see
+section 16 for the deliberate shift to natural agent composition over the
+gated `outreach_items`. A channel route sets that target at job creation.
 `ctx.post_message` remains the transport for looks run inside a live
 conversation, and the transport now raises on a refused handle
 instead of pretending success.
@@ -506,13 +508,31 @@ Changes:
   scheduled look to weigh against live sources. Look-back briefs also
   include `pending_decisions` so the judge does not duplicate already
   parked items.
-- **Natural agent outreach.** All deterministic gates stay in code, and
-  `submit_candidates` / `finalize_report` return `should_deliver` plus
-  structured `outreach_items` (and clean prose fallback with no headers,
-  bullet logs, ID tags, `(unverified)` labels, or slash-command footers).
-  Scheduled/urgent cron prompts and `SKILL.md` instruct the agent to
-  return `[SILENT]` when `should_deliver` is false, and otherwise write a
-  short, natural direct message in its own voice covering only the
-  approved `outreach_items`. Delivery routing (`delivery_route` /
-  `delivery_channel`) remains completely platform-agnostic (`slack:...`,
-  `telegram`, `discord:...`, `inbox`, etc.).
+- **Natural agent outreach (intentional trade-off, issue #71).** All
+  deterministic gates stay in code (live verification, dedupe, never-list
+  filtering, volume caps, permissions, and truthful post-execution status
+  via `finalize_report`), and `submit_candidates` / `finalize_report`
+  return `should_deliver` plus structured `outreach_items` (and a clean
+  prose fallback in `final_response` with no headers, bullet logs, ID
+  tags, `(unverified)` labels, or slash-command footers). Scheduled and
+  urgent cron prompts and `SKILL.md` require `[SILENT]` when
+  `should_deliver` is false, and otherwise let the agent compose a short,
+  natural direct message in its own voice covering only the approved
+  `outreach_items`. This deliberately trades away code-locked verbatim
+  phrasing in favor of human-sounding assistant outreach: code enforces
+  what is cleared to surface, what is allowed to execute, and when the
+  run stays silent, while the model owns the final wording. To prevent
+  ambiguous replies without numeric `#<id>` handles (issue #70),
+  `SKILL.md` instructs the agent to match via `proactivity_list_pending`
+  and ask to disambiguate whenever two or more pending rows could match.
+  Delivery routing (`delivery_route` / `delivery_channel`) remains
+  completely platform-agnostic (`slack:...`, `telegram`, `discord:...`,
+  `inbox`, etc.).
+- **Silent look-back actions & unseen expiries (issue #73).** When a
+  silent look-back executes a permitted action (either via an injected
+  executor or when `proactivity_resolve_pending` marks a look-back action
+  `done`/`failed`), a one-time `executed` / `execution_failed` note is
+  queued in `lookback_notes` so the next scheduled check-in casually
+  mentions what was handled. Unseen look-back decisions whose deadline
+  grace window already elapsed before first presentation expire silently
+  instead of announcing the drop of an item the user never saw.
