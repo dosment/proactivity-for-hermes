@@ -220,6 +220,7 @@ class StateStore:
             ("last_reminded_ts", "REAL"),
             ("remind_count", "INTEGER NOT NULL DEFAULT 0"),
             ("deadline_ts", "REAL"),
+            ("deadline_user_set", "INTEGER NOT NULL DEFAULT 0"),
             ("expired_reason", "TEXT NOT NULL DEFAULT ''"),
         ],
     }
@@ -502,6 +503,32 @@ class StateStore:
                 (now, deadline_ts, pending_id),
             )
             self._conn.commit()
+
+    def set_pending_deadline(self, pending_id: int,
+                             deadline_ts: Optional[float]) -> bool:
+        """Set or clear a user-requested deadline on an undecided row.
+
+        Clears last_reminded_ts when a new deadline is set so an earlier
+        reminder cooldown does not suppress the newly scheduled time.
+        Returns False if the row does not exist or is no longer pending.
+        """
+        with self._lock:
+            if deadline_ts is None:
+                cur = self._conn.execute(
+                    "UPDATE pending_actions SET deadline_ts = NULL,"
+                    " deadline_user_set = 0"
+                    " WHERE id = ? AND status = 'pending'",
+                    (pending_id,),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE pending_actions SET deadline_ts = ?,"
+                    " deadline_user_set = 1, last_reminded_ts = NULL"
+                    " WHERE id = ? AND status = 'pending'",
+                    (float(deadline_ts), pending_id),
+                )
+            self._conn.commit()
+            return cur.rowcount == 1
 
     def expire_pending(self, pending_id: int, reason: str) -> bool:
         """Atomically move an undecided row to 'expired' (issue #56).

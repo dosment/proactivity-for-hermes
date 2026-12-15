@@ -23,7 +23,8 @@ SKILL_DESCRIPTION = (
 )
 
 COMMAND_ARGS_HINT = (
-    "[status|pending|decide|approve <id>|decline <id>|log [today|week]|"
+    "[status|pending|decide|approve <id>|decline <id>|"
+    "deadline <id> <YYYY-MM-DD|off>|log [today|week]|"
     "permits|feedback <id> <handled|not_useful|useful|never> [topic]|"
     "undo [id]|autotune <soft|ask|off>|"
     "goal <text>|ungoal <text>|never <topic>|tell <topic>|"
@@ -116,17 +117,20 @@ def register(ctx):
             [], wrap(runtime.tool_list_pending)),
         _tool(
             "proactivity_resolve_pending",
-            "Record the user's decision or execution transition on a "
-            "pending action: approve (re-verifies evidence, returns the "
-            "action payload), claim (atomically moves approved -> "
-            "running so concurrent sessions cannot execute twice), "
-            "decline, done, or failed. Transitions are strict and "
-            "atomic: approve/decline from pending, claim from approved, "
-            "done/failed from running or approved.",
+            "Record the user's decision, deadline, or execution transition "
+            "on a pending action: approve (re-verifies evidence, returns the "
+            "action payload), claim (atomically moves approved -> running so "
+            "concurrent sessions cannot execute twice), decline, set_deadline "
+            "(stores or clears a user-requested reminder deadline on a "
+            "pending row via `deadline`: ISO date/time or 'off'), done, or "
+            "failed. Transitions are strict and atomic: approve/decline/"
+            "set_deadline from pending, claim from approved, done/failed "
+            "from running or approved.",
             {"id": {"type": "integer"},
              "decision": {"type": "string",
                           "enum": ["approve", "claim", "decline",
-                                   "done", "failed"]}},
+                                   "set_deadline", "done", "failed"]},
+             "deadline": {"type": "string"}},
             ["id", "decision"], wrap(runtime.tool_resolve_pending)),
         _tool(
             "proactivity_update_preferences",
