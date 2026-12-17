@@ -817,6 +817,23 @@ class StateStore:
                 "SELECT * FROM run_log ORDER BY id").fetchall()
             return [dict(r) for r in rows]
 
+    def count_run_log(self, event: str, level: Optional[str] = None,
+                      since_ts: float = 0.0) -> int:
+        with self._lock:
+            if level is None:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM run_log"
+                    " WHERE event = ? AND ts >= ?",
+                    (event, float(since_ts)),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM run_log"
+                    " WHERE event = ? AND level = ? AND ts >= ?",
+                    (event, level, float(since_ts)),
+                ).fetchone()
+            return int(row["n"]) if row is not None else 0
+
     # -- upcoming look-ahead dedupe (issue #34) -----------------------------
 
     def is_upcoming_seen(self, dedupe_key: str,

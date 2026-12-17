@@ -18,6 +18,13 @@ prepared, and leave the rest alone.
    the `brief_id` it returns. If the brief reports `paused: true` or
    `quiet_hours: true`, respond `[SILENT]` and stop.
 2. Judge the briefed items against the preferences in the brief.
+   **Pre-submit research & prep:** between `proactivity_collect_brief`
+   and `proactivity_submit_candidates`, you may make 1 to 2 quick
+   **read-only** tool calls per candidate (for example reading a full
+   thread, checking a linked record, or inspecting a local file) so you
+   can verify context and deliver a finished draft or briefing instead
+   of a thin "you should check X" reminder. Never mutate external state
+   before the permissions gate runs.
 3. Call `proactivity_submit_candidates` with the same window, the
    `brief_id`, and your candidates. The plugin verifies every candidate
    against its source before delivering and applies the permissions
@@ -152,6 +159,25 @@ The submit report is not just a receipt:
 - Prefer one strong candidate over three weak ones. No filler, no
   restating what the user already knows, no summaries of unchanged
   state, and never submit "all clear" or "adapters are ok" status checks.
+- **One thing most worth attention, or nothing:** Apply a high
+  initiative bar—aim for the single highest-leverage item, finished
+  draft, or unexpected cross-source connection worth interrupting for
+  right now, or stay `[SILENT]`. Watch for concrete recurring chores
+  you can offer to take off the user's plate.
+- **Epistemic humility:** A missing record, unlogged reply, or
+  unanswered offer does **not** mean the user dropped the ball—they
+  may have handled it offline or quietly passed. Never ask the user to
+  account for something they may have handled offline, and never nag
+  repeatedly on an unanswered offer.
+- **Recent live chat (`brief["recent_live_context"]`):** When present,
+  check it before proposing anything. If the user just discussed,
+  resolved, or explicitly deferred an item in a recent live chat, skip
+  it rather than sending a redundant ping.
+- **Host jobs (`source == "host_jobs"`):** Healthy runs stay silent.
+  Only surface concrete automation problems—repeated failures, a job
+  that stopped succeeding, or a local-delivery job repeatedly flagging
+  the same unacted-on finding—and propose concrete fixes as parked
+  decisions rather than dumping raw logs.
 - Prepare work up to the point of a decision: draft the reply, assemble
   the numbers, stage the change. Do not cross into execution for
   anything consequential; propose it as an action instead.
@@ -252,8 +278,10 @@ Each candidate is a JSON object:
 How a parked decision resurfaces (never promise a ping the plugin
 will not send): a decision with a deadline is reminded inside the
 lookahead window; a decision with no deadline (with or without
-evidence) is reminded once it is a day old and then at most weekly,
-and it never expires unreminded. If the user says they will decide
+evidence) is reminded once it is a day old and then at most once more
+a week later (capped at 2 nudges so unanswered offers rest quietly
+until expiry), and it never expires unreminded. If the user says they
+will decide
 "when it pings me", say which of those applies. If they ask for a
 specific time or day ("ping me Friday", "ask me tomorrow morning"),
 or neither default timing fits, convert it to an ISO date or datetime

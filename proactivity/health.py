@@ -52,6 +52,7 @@ _DISPLAY_NAMES = {
     "calendar": "Calendar",
     "tasks": "Tasks",
     "linear": "Linear",
+    "host_jobs": "Host jobs",
 }
 
 _AUTH_PATTERNS = [
