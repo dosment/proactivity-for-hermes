@@ -126,11 +126,25 @@ def _load_plugin_module():
 
 class SlackTargetAndBlocksTests(unittest.TestCase):
     def test_parse_slack_target_routes_and_fallbacks(self):
+        import os
         self.assertEqual(
             parse_slack_target("channel", "slack:C12345"), ("C12345", ""))
         self.assertEqual(
             parse_slack_target("channel", "slack:C12345:1700.123"),
             ("C12345", "1700.123"))
+        # Bare `slack` resolves SLACK_HOME_CHANNEL (Hermes home-channel target).
+        prev = os.environ.get("SLACK_HOME_CHANNEL")
+        try:
+            os.environ["SLACK_HOME_CHANNEL"] = "C_HOME_99"
+            self.assertEqual(
+                parse_slack_target("channel", "slack"), ("C_HOME_99", ""))
+            os.environ.pop("SLACK_HOME_CHANNEL", None)
+            self.assertIsNone(parse_slack_target("channel", "slack"))
+        finally:
+            if prev is None:
+                os.environ.pop("SLACK_HOME_CHANNEL", None)
+            else:
+                os.environ["SLACK_HOME_CHANNEL"] = prev
         # Non-Slack or `both` routes fall back to plain text.
         self.assertIsNone(parse_slack_target("chat", "slack:C12345"))
         self.assertIsNone(parse_slack_target("both", "slack:C12345"))

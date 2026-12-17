@@ -58,10 +58,15 @@ SLACK_SECTION_LIMIT = 2900
 
 
 def parse_slack_target(delivery_route: str, delivery_channel: str,
-                       slack_cfg: Optional[dict[str, Any]] = None
+                       slack_cfg: Optional[dict[str, Any]] = None,
+                       *, home_channel: Optional[str] = None
                        ) -> Optional[tuple[str, str]]:
     """Return `(channel_id, thread_ts)` when delivery targets a single
     Slack channel suitable for Block Kit button delivery, else None.
+
+    Accepts `slack:<channel_id>`, `slack:<channel_id>:<thread_ts>`, or
+    bare `slack` (resolved against `SLACK_HOME_CHANNEL` / `home_channel`,
+    matching Hermes's Slack home-channel cron target).
 
     Returns None for non-Slack routes (`chat`, `telegram`, `discord`,
     `inbox`, etc.), `both` routes (where returning `[SILENT]` would drop
@@ -77,6 +82,20 @@ def parse_slack_target(delivery_route: str, delivery_channel: str,
         raw = str(cfg.get("button_channel") or "").strip()
         if raw and not raw.lower().startswith("slack:"):
             raw = f"slack:{raw}"
+    if raw.lower() == "slack":
+        resolved_home = str(
+            home_channel
+            or cfg.get("home_channel")
+            or cfg.get("button_channel")
+            or os.environ.get("SLACK_HOME_CHANNEL")
+            or ""
+        ).strip()
+        if not resolved_home:
+            return None
+        if resolved_home.lower().startswith("slack:"):
+            raw = resolved_home
+        else:
+            raw = f"slack:{resolved_home}"
     if not raw.lower().startswith("slack:"):
         return None
     rest = raw[len("slack:"):].strip()
