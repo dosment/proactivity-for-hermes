@@ -595,3 +595,41 @@ to reach Muse parity without overbuilding:
   calibrated to Muse parity; split clickable Slack Block Kit approval buttons
   into #91 using Hermes's verified `register_platform_handler("slack", ...)`
   + `register_slack_action_handler` lifecycle.
+
+## 18. Clickable Slack Block Kit approval buttons (issue #91)
+
+Cron runs delivering via `delivery_mode="final_response"` send plain text
+and may execute outside the gateway's live Slack event loop. To attach
+clickable Approve / Decline / Later buttons to single-action parked
+decisions targeting Slack without breaking plain-text delivery elsewhere:
+
+- **Wire on gateway connect, not in `register(ctx)`.** Verified against
+  Hermes core (`hermes_cli/plugins_context.py` and
+  `plugins/platforms/slack/adapter.py`): `ctx.spawn_task(...)` requires a
+  running asyncio event loop and raises on Hermes's synchronous
+  plugin-loader thread. `proactivity/slack_buttons.py` therefore registers
+  `on_platform_connect` via `ctx.register_platform_handler("slack", ...)`
+  and spawns the SQLite outbox consumer inside that callback (which runs
+  on the gateway event loop during `connect()` / `rewire_plugin_handlers()`),
+  and wires `handle_action` via `ctx.register_slack_action_handler` scoped
+  to `^proact:(approve|decline|later):\d+$`.
+- **SQLite outbox + live heartbeat.** The gateway consumer refreshes a
+  `slack_buttons` heartbeat in `state.db` (`transport_heartbeats`) and
+  clears it on unload. When a scheduled look has a single parked decision
+  targeting a Slack channel (`delivery_route="channel"`,
+  `delivery_channel="slack:..."` or bare `"slack"` with
+  `SLACK_HOME_CHANNEL`) and the heartbeat is fresh,
+  `proactivity_submit_candidates` / `proactivity_finalize_report` sets
+  `slack_buttons_ready: true` and the session queues its composed message
+  via `proactivity_deliver_slack_buttons` and returns `[SILENT]`. Any
+  non-Slack route (`chat`, `both`, `telegram`, `inbox`), multi-decision
+  look, or offline gateway falls back cleanly to plain-text
+  `final_response`.
+- **Authorized, atomic button clicks.** `handle_action` calls `await ack()`
+  immediately, verifies `(channel, ts, pending_id)` against `slack_outbox`,
+  enforces configured user allowlists (rejecting unauthorized or bot
+  clicks), executes the existing atomic `tool_resolve_pending` path
+  (including evidence re-verification and double-click protection), updates
+  the original Slack message via `chat_update` to remove the buttons, and
+  wakes the Slack chat via `ctx.inject_message(..., origin=...)` when
+  `allow_gateway_injection` is enabled.

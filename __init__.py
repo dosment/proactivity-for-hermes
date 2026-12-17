@@ -13,8 +13,10 @@ executes this file with the repo root already on sys.path.
 
 try:
     from .proactivity.runtime import PluginRuntime, skill_path
+    from .proactivity.slack_buttons import ACTION_ID_RE
 except ImportError:  # executed as a top-level module (tests, tooling)
     from proactivity.runtime import PluginRuntime, skill_path
+    from proactivity.slack_buttons import ACTION_ID_RE
 
 SKILL_DESCRIPTION = (
     "Judgment playbook for proactivity looks: how to judge a brief, "
@@ -105,6 +107,17 @@ def register(ctx):
             "(done or failed) for each id.",
             {"report_id": {"type": "string"}},
             ["report_id"], wrap(runtime.tool_finalize_report)),
+        _tool(
+            "proactivity_deliver_slack_buttons",
+            "Queue a composed single-decision outreach message for Slack "
+            "delivery with clickable Approve / Decline / Later Block Kit "
+            "buttons when slack_buttons_ready is true. Respond [SILENT] "
+            "when queued=true; fall back to plain-text final_response "
+            "otherwise.",
+            {"report_id": {"type": "string"},
+             "message": {"type": "string"}},
+            ["report_id", "message"],
+            wrap(runtime.tool_deliver_slack_buttons)),
         _tool(
             "proactivity_list_pending",
             "List actions parked by the permissions gate. Defaults to "
@@ -265,5 +278,24 @@ def register(ctx):
         ctx.on_unload(runtime.close)
     except Exception:
         pass
+
+    # Wire Slack Block Kit approval buttons on gateway connect (#91).
+    # The async outbox consumer is spawned inside on_platform_connect (on
+    # the gateway event loop), never here on the sync plugin-loader thread.
+    register_platform = getattr(ctx, "register_platform_handler", None)
+    if callable(register_platform):
+        try:
+            register_platform("slack", runtime.slack_buttons.on_platform_connect)
+        except Exception as exc:
+            runtime.state.log(
+                "warning", "slack_platform_handler_failed", str(exc))
+    register_slack_action = getattr(ctx, "register_slack_action_handler", None)
+    if callable(register_slack_action):
+        try:
+            register_slack_action(
+                ACTION_ID_RE, runtime.slack_buttons.handle_action)
+        except Exception as exc:
+            runtime.state.log(
+                "warning", "slack_action_handler_failed", str(exc))
 
     runtime.start()
