@@ -237,6 +237,18 @@ directory to override defaults:
   silently (`deliver: "local"`). In a live conversation the plugin
   delivers to the chat itself, since `ctx.post_message` cannot target a
   channel.
+- **Clickable Slack approval buttons:** When `delivery_route` is
+  `"channel"` targeting Slack (`slack:<channel_id>` or bare `slack` with
+  `SLACK_HOME_CHANNEL`) and the Hermes Slack gateway is connected,
+  single-action parked decisions automatically attach **Approve**,
+  **Decline**, and **Later** Block Kit buttons (other platforms and
+  offline gateways fall back to plain text). Button clicks honor
+  `SLACK_ALLOWED_USERS` (or `adapters.slack.owner_user_id` /
+  `allowed_users`). To run approved actions immediately on click, enable
+  `plugins.entries.proactivity.allow_gateway_injection: true` in
+  `~/.hermes/config.yaml`; otherwise clicking **Approve** records the
+  approval and prompts you to say `run #<id>` in chat. Set
+  `adapters.slack.buttons_enabled: false` to opt out.
 - **Weekday-only looks (`look_times` day rules):** a look time can be
   `"HH:MM"` (every day) or `{"time": "HH:MM", "days": ...}` where
   `days` is `"weekdays"`, `"weekends"`, or a list such as

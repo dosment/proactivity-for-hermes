@@ -24,6 +24,8 @@ from .gates import (check_pending_evidence, normalize_category,
 from .look import TUNE_COOLDOWN_SECONDS
 from .look import LookEngine
 from .preferences import PreferencesFile
+from .slack_buttons import (ACTION_ID_RE, SlackButtonBridge,
+                            report_decision_pending_id)
 from .state import StateStore
 from .triggers import ManifestCronBackend, register_triggers
 
@@ -92,6 +94,7 @@ class PluginRuntime:
         self._cron_retry_failures = 0
         self._fp_stop = threading.Event()
         self._fp_thread: Optional[threading.Thread] = None
+        self.slack_buttons = SlackButtonBridge(self)
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -190,6 +193,10 @@ class PluginRuntime:
         self._fp_stop.set()
         if self._fp_thread is not None and self._fp_thread.is_alive():
             self._fp_thread.join(timeout=2.0)
+        try:
+            self.slack_buttons.close()
+        except Exception:
+            pass
         try:
             self.state.close()
         except Exception:
@@ -361,6 +368,7 @@ class PluginRuntime:
             "cron": self.cron_lines,
             "cron_health": self._cron_health_status(),
             "schedule": self._schedule_status(),
+            "slack_buttons": self.slack_buttons.status_summary(),
         }
         if urgent_passthrough:
             payload["urgent_monitor_note"] = (
@@ -514,12 +522,28 @@ class PluginRuntime:
                     "for each id. Only then is the action actually done.")
         elif delivery_mode == "final_response":
             if payload.get("should_deliver"):
-                payload["instruction"] = (
-                    "Write a short, natural message directly to the user "
-                    "in your own voice covering ONLY outreach_items — like "
-                    "a helpful assistant DMing them. No headings, no "
-                    "numbered or bulleted lists, no ID tags, and no "
-                    "slash-command footers.")
+                btn_pid = self.slack_buttons.eligible_pending_id(payload)
+                if btn_pid is not None and not self.config.dry_run:
+                    payload["slack_buttons_ready"] = True
+                    payload["slack_decision_id"] = btn_pid
+                    payload["instruction"] = (
+                        "Compose a short, natural message directly to the "
+                        "user in your own voice covering ONLY outreach_items "
+                        "(no headings, bullets/numbers, IDs, or slash "
+                        "commands), then pass it to "
+                        "proactivity_deliver_slack_buttons(report_id="
+                        f"\"{report.report_id}\", message=...) so Slack "
+                        "attaches clickable Approve / Decline / Later "
+                        "buttons. If it returns queued=true, respond "
+                        "[SILENT] verbatim so cron does not double-post; "
+                        "otherwise send the message as your final response.")
+                else:
+                    payload["instruction"] = (
+                        "Write a short, natural message directly to the user "
+                        "in your own voice covering ONLY outreach_items — like "
+                        "a helpful assistant DMing them. No headings, no "
+                        "numbered or bulleted lists, no ID tags, and no "
+                        "slash-command footers.")
             else:
                 payload["instruction"] = (
                     "Nothing to surface. Respond [SILENT] verbatim.")
@@ -532,9 +556,93 @@ class PluginRuntime:
         if not report_id:
             return _json({"error": "report_id is required"})
         try:
-            return _json(self.engine.finalize_report(report_id))
+            payload = self.engine.finalize_report(report_id)
         except ValueError as exc:
             return _json({"error": str(exc)})
+        btn_pid = self.slack_buttons.eligible_pending_id(payload)
+        if btn_pid is not None and not self.config.dry_run:
+            payload["slack_buttons_ready"] = True
+            payload["slack_decision_id"] = btn_pid
+            payload["instruction"] = (
+                "Compose a short, natural message covering ONLY "
+                "outreach_items, then call proactivity_deliver_slack_buttons("
+                f"report_id=\"{report_id}\", message=...) to deliver it with "
+                "clickable Slack buttons. If queued=true, respond [SILENT] "
+                "verbatim; otherwise send the message as your final response.")
+        return _json(payload)
+
+    def tool_deliver_slack_buttons(self, params: dict) -> str:
+        """Queue a composed single-decision outreach message into the
+        SQLite Slack outbox so the live gateway Slack adapter posts it
+        with clickable Approve / Decline / Later buttons (issue #91)."""
+        report_id = str((params or {}).get("report_id") or "").strip()
+        message = str((params or {}).get("message") or "").strip()
+        if not report_id or not message:
+            return _json({
+                "ok": False,
+                "queued": False,
+                "fallback": "plain_text",
+                "reason": "report_id and message are required",
+            })
+        if self.config.dry_run:
+            return _json({
+                "ok": False,
+                "queued": False,
+                "fallback": "plain_text",
+                "reason": "dry_run is enabled",
+            })
+        stored = self.state.get_report(report_id)
+        if stored is None:
+            return _json({
+                "ok": False,
+                "queued": False,
+                "fallback": "plain_text",
+                "reason": f"report {report_id!r} is unknown or expired",
+            })
+        pending_id = report_decision_pending_id(stored)
+        if pending_id is None:
+            return _json({
+                "ok": False,
+                "queued": False,
+                "fallback": "plain_text",
+                "reason": "report does not contain a single parked decision",
+            })
+        target = self.slack_buttons.resolve_target()
+        if target is None:
+            return _json({
+                "ok": False,
+                "queued": False,
+                "fallback": "plain_text",
+                "reason": "delivery target is not a Slack channel",
+            })
+        if not self.slack_buttons.is_transport_fresh():
+            return _json({
+                "ok": False,
+                "queued": False,
+                "fallback": "plain_text",
+                "reason": "Slack gateway transport is offline",
+            })
+        channel_id, thread_ts = target
+        outbox_id, created = self.state.enqueue_slack_outbox(
+            report_id=report_id,
+            pending_id=pending_id,
+            channel_id=channel_id,
+            message_text=message,
+            thread_ts=thread_ts,
+        )
+        return _json({
+            "ok": True,
+            "queued": True,
+            "created": created,
+            "outbox_id": outbox_id,
+            "pending_id": pending_id,
+            "channel_id": channel_id,
+            "final_response": "[SILENT]",
+            "instruction": (
+                "Queued Slack Block Kit delivery with approval buttons. "
+                "Respond [SILENT] verbatim so cron does not double-post."
+            ),
+        })
 
     def tool_lookback_due(self, params: dict) -> str:
         due = self.state.due_lookbacks(

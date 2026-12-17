@@ -41,6 +41,12 @@ prepared, and leave the rest alone.
      `report_id`.
    - If `should_deliver` is `false` (or `final_response` is `[SILENT]`),
      respond `[SILENT]` verbatim and stop.
+   - If `slack_buttons_ready` is `true`, compose your short, natural
+     message covering ONLY `outreach_items` and pass it to
+     `proactivity_deliver_slack_buttons(report_id, message)` so Slack
+     attaches clickable Approve / Decline / Later buttons. If it returns
+     `queued: true`, respond `[SILENT]` verbatim so cron does not
+     double-post; otherwise fall back to sending the message normally.
    - Otherwise, compose a **short, natural message directly to the user
      in your own voice** covering ONLY the approved `outreach_items`
      (see **Writing the outreach message** below).

@@ -188,6 +188,28 @@ CREATE TABLE IF NOT EXISTS lookback_notes (
     status TEXT NOT NULL DEFAULT 'queued',
     consumed_ts REAL
 );
+CREATE TABLE IF NOT EXISTS slack_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_ts REAL NOT NULL,
+    report_id TEXT NOT NULL UNIQUE,
+    pending_id INTEGER NOT NULL,
+    channel_id TEXT NOT NULL,
+    thread_ts TEXT NOT NULL DEFAULT '',
+    message_text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    posted_channel TEXT NOT NULL DEFAULT '',
+    posted_ts TEXT NOT NULL DEFAULT '',
+    resolved_action TEXT NOT NULL DEFAULT '',
+    resolved_by TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS transport_heartbeats (
+    transport TEXT PRIMARY KEY,
+    updated_ts REAL NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
 """
 
 # Retention for the pruning pass (issue #25): diagnostics and history
@@ -292,6 +314,9 @@ class StateStore:
             self._conn.execute(
                 "DELETE FROM urgent_seen WHERE seen_ts < ?",
                 (now - SEEN_RETENTION,))
+            self._conn.execute(
+                "DELETE FROM slack_outbox WHERE created_ts < ?",
+                (now - LOOKBACK_DONE_RETENTION,))
             self._conn.commit()
 
     # -- seen items and dedupe -------------------------------------------
@@ -1259,3 +1284,176 @@ class StateStore:
                 "  OR (cooldown_until IS NOT NULL AND cooldown_until > ?))",
                 (operation, value, now)).fetchone()
             return row is not None
+
+    # -- gateway transport heartbeats & Slack button outbox (issue #91) ------
+
+    def set_transport_heartbeat(self, transport: str,
+                                meta: Optional[dict[str, Any]] = None,
+                                now: Optional[float] = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO transport_heartbeats"
+                " (transport, updated_ts, meta_json) VALUES (?, ?, ?)"
+                " ON CONFLICT(transport) DO UPDATE SET"
+                " updated_ts = excluded.updated_ts,"
+                " meta_json = excluded.meta_json",
+                (str(transport), ts, json.dumps(meta or {})),
+            )
+            self._conn.commit()
+
+    def get_transport_heartbeat(self, transport: str
+                                ) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT transport, updated_ts, meta_json"
+                " FROM transport_heartbeats WHERE transport = ?",
+                (str(transport),),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "transport": row["transport"],
+                "updated_ts": float(row["updated_ts"]),
+                "meta": json.loads(row["meta_json"] or "{}"),
+            }
+
+    def clear_transport_heartbeat(self, transport: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM transport_heartbeats WHERE transport = ?",
+                (str(transport),),
+            )
+            self._conn.commit()
+
+    def enqueue_slack_outbox(self, report_id: str, pending_id: int,
+                             channel_id: str, message_text: str,
+                             thread_ts: str = "") -> tuple[int, bool]:
+        """Insert a Slack Block Kit message into the outbox. Idempotent on
+        report_id: returns (outbox_id, created)."""
+        now = time.time()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT id FROM slack_outbox WHERE report_id = ?",
+                (str(report_id),),
+            ).fetchone()
+            if existing is not None:
+                return int(existing["id"]), False
+            cur = self._conn.execute(
+                "INSERT INTO slack_outbox"
+                " (created_ts, report_id, pending_id, channel_id, thread_ts,"
+                "  message_text, status, attempts, updated_ts)"
+                " VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?)",
+                (now, str(report_id), int(pending_id), str(channel_id),
+                 str(thread_ts or ""), str(message_text), now),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid), True
+
+    def claim_next_slack_outbox(self, max_attempts: int = 3
+                                ) -> Optional[dict[str, Any]]:
+        """Atomically claim one queued Slack outbox row for sending."""
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM slack_outbox"
+                " WHERE status = 'queued' AND attempts < ?"
+                " ORDER BY id LIMIT 1",
+                (int(max_attempts),),
+            ).fetchone()
+            if row is None:
+                return None
+            oid = int(row["id"])
+            cur = self._conn.execute(
+                "UPDATE slack_outbox"
+                " SET status = 'sending', attempts = attempts + 1,"
+                "     updated_ts = ?"
+                " WHERE id = ? AND status = 'queued'",
+                (now, oid),
+            )
+            self._conn.commit()
+            if cur.rowcount != 1:
+                return None
+            claimed = self._conn.execute(
+                "SELECT * FROM slack_outbox WHERE id = ?", (oid,),
+            ).fetchone()
+            return dict(claimed) if claimed is not None else None
+
+    def mark_slack_outbox_sent(self, outbox_id: int, posted_channel: str,
+                               posted_ts: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE slack_outbox"
+                " SET status = 'sent', posted_channel = ?, posted_ts = ?,"
+                "     last_error = '', updated_ts = ?"
+                " WHERE id = ?",
+                (str(posted_channel), str(posted_ts), time.time(),
+                 int(outbox_id)),
+            )
+            self._conn.commit()
+
+    def mark_slack_outbox_failed(self, outbox_id: int, error: str,
+                                 max_attempts: int = 3) -> None:
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT attempts FROM slack_outbox WHERE id = ?",
+                (int(outbox_id),),
+            ).fetchone()
+            if row is None:
+                return
+            next_status = "queued" if int(row["attempts"]) < int(max_attempts) \
+                else "failed"
+            self._conn.execute(
+                "UPDATE slack_outbox"
+                " SET status = ?, last_error = ?, updated_ts = ?"
+                " WHERE id = ?",
+                (next_status, str(error)[:500], now, int(outbox_id)),
+            )
+            self._conn.commit()
+
+    def find_slack_outbox_by_message(
+        self, channel_id: str, message_ts: str,
+        pending_id: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        with self._lock:
+            if pending_id is not None:
+                row = self._conn.execute(
+                    "SELECT * FROM slack_outbox"
+                    " WHERE posted_channel = ? AND posted_ts = ?"
+                    "   AND pending_id = ?"
+                    " ORDER BY id DESC LIMIT 1",
+                    (str(channel_id), str(message_ts), int(pending_id)),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM slack_outbox"
+                    " WHERE posted_channel = ? AND posted_ts = ?"
+                    " ORDER BY id DESC LIMIT 1",
+                    (str(channel_id), str(message_ts)),
+                ).fetchone()
+            return dict(row) if row is not None else None
+
+    def mark_slack_outbox_resolved(self, outbox_id: int, action: str,
+                                   resolved_by: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE slack_outbox"
+                " SET status = 'resolved', resolved_action = ?,"
+                "     resolved_by = ?, updated_ts = ?"
+                " WHERE id = ?",
+                (str(action), str(resolved_by), time.time(), int(outbox_id)),
+            )
+            self._conn.commit()
+
+    def list_slack_outbox(self, status: Optional[str] = None
+                          ) -> list[dict[str, Any]]:
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM slack_outbox ORDER BY id").fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM slack_outbox WHERE status = ? ORDER BY id",
+                    (str(status),)).fetchall()
+            return [dict(r) for r in rows]
