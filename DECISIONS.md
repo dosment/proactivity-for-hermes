@@ -536,3 +536,62 @@ Changes:
   mentions what was handled. Unseen look-back decisions whose deadline
   grace window already elapsed before first presentation expire silently
   instead of announcing the drop of an item the user never saw.
+
+## 17. Muse-parity wave & Hermes core verification (issues #82–#87)
+
+Audited the open roadmap against Hermes core (`hermes_cli/plugins_context.py`,
+`agent/system_prompt.py`, `cron/scheduler.py`, `hermes_cli/plugins_injection.py`)
+to reach Muse parity without overbuilding:
+
+- **Cron startup-race retry & health (#82).** `DispatchCronBackend._dispatch`
+  now raises `CronToolUnavailableError` when neither `cronjob_manage` nor
+  `cronjob` is registered yet; initial load logs that startup race at `info`
+  (`cron_dispatch_deferred`), while `hook_session_start` keeps
+  `_cron_needs_retry` armed until dispatch actually succeeds and logs any
+  failed retry at `error` (`cron_dispatch_failed`), surfaced in
+  `/proactivity status` under `cron_health`.
+- **Code-side status-filler guard (#83).** `match_status_filler` in
+  `proactivity/gates.py` rejects model-submitted adapter-health or all-clear
+  filler candidates on summary/detail text regardless of cited evidence or
+  topic (logging `candidate_rejected_status_filler` with the matched rule),
+  while leaving code-owned `_health_lines`, coverage notes, substantive items,
+  and `host_jobs` alerts untouched. We deliberately avoided Hermes's
+  `transform_llm_output(hold_stream=True)` hook because holding streams
+  disables response streaming globally for the profile.
+- **Host cron jobs awareness (#84).** Added read-only `HostJobsAdapter`
+  (`proactivity/adapters/host_jobs.py`) reading `<HERMES_HOME>/cron/jobs.json`,
+  `executions.db` (`?mode=ro`), and bounded excerpts of `cron/output/<job_id>/`.
+  Hermes disables the `cronjob` toolset inside cron sessions by default
+  (`_resolve_cron_disabled_toolsets`), so direct read-only file/DB access is
+  the reliable path. Excludes `proactivity-*` and disabled jobs, stays silent
+  on healthy fleets, surfaces repeated failure streaks and repeated local
+  findings once (deduped via normalized signatures), and reports scope in
+  `/proactivity status` `coverage`.
+- **Live-chat system prompt section (#85).** Wired
+  `ctx.register_system_prompt_section("proactivity_live", ...)` (with graceful
+  fallback on older Hermes builds) so normal live conversations know in-turn
+  follow-through, steering/feedback tools, parked-decision resolution, and
+  standing permits/goals without manually loading the skill. Returns `""` for
+  cron sessions (`platform == "cron"` or `ctx.current_cron_execution()`) and
+  when paused or `level == "off"`.
+- **Judgment playbook & undated nudge cap (#86).** Updated
+  `skills/proactivity/SKILL.md` to permit 1–2 quick read-only lookups between
+  `collect_brief` and `submit_candidates` (verified available in Hermes cron
+  sessions), added epistemic humility and "one thing most worth attention, or
+  nothing" guidance, and capped unanswered undated parked-decision nudges at
+  `undated_max_nudges` (default 2) in `_review_undated` while preserving
+  explicit user-set deadlines.
+- **Read-only live-context handoff (#87, Option 1).** Added
+  `proactivity/live_context.py` to attach a bounded `recent_live_context`
+  summary (default last 3 hours, excluding cron sessions) from
+  `<HERMES_HOME>/state.db` (`?mode=ro`) to scheduled/urgent briefs as
+  non-evidence context so looks skip items just resolved in live chat.
+  Dropped Option 2 (`ctx.inject_message` live-session handoff) after verifying
+  in `plugins_injection.py` / `plugin_keyless_inject.py` that keyless cron
+  injection refuses messaging chats and keyed injection requires
+  `allow_gateway_injection` + an in-process gateway.
+- **Deferred out-of-scope items (#88–#90 → #91).** Closed watches (#88),
+  multi-day arcs (#89), and the deprecated legacy web dashboard (#90) to stay
+  calibrated to Muse parity; split clickable Slack Block Kit approval buttons
+  into #91 using Hermes's verified `register_platform_handler("slack", ...)`
+  + `register_slack_action_handler` lifecycle.

@@ -190,6 +190,83 @@ DONE_STATUSES = frozenset(
     {"done", "completed", "complete", "cancelled", "canceled", "closed",
      "resolved"})
 
+# Code-owned adapter-health / all-clear filler backstop (issue #83).
+# Health reporting belongs strictly to _health_lines; models may not
+# submit status-only or adapter-health candidates dressed up with
+# unrelated fresh evidence or neutral topics.
+_ALL_CLEAR_FILLER_RULES: tuple[tuple[str, re.Pattern], ...] = (
+    ("all_clear_phrase", re.compile(
+        r"\ball\s+clear\b"
+        r"|\bnothing\s+(?:held|new\s+to\s+report|to\s+report|needs?\s+attention)\b"
+        r"|\bno\s+(?:adapter\s+|source\s+)?failures?\b"
+        r"|\bno\s+new\s+(?:items|updates|alerts|signals)\b",
+        re.IGNORECASE,
+    )),
+    ("adapter_health_check", re.compile(
+        r"\b(?:adapter|source|plugin|proactivity)\s+health\s*check\b"
+        r"|\bhealth\s*check\s+(?:after|for|complete|completed|passed|ok|okay|clean)\b"
+        r"|\b(?:all\s+(?:three|two|four|five|\d+)\s+)?(?:adapters?|sources?)\s+"
+        r"(?:are|is|look(?:ing)?|remain(?:s|ing)?)\s+(?:all\s+)?"
+        r"(?:ok|okay|healthy|fine|up|good|running(?:\s+fine)?|working(?:\s+fine)?|reachable)\b",
+        re.IGNORECASE,
+    )),
+)
+
+_BASE_ADAPTER_NAMES = frozenset({
+    "adapter", "adapters", "source", "sources", "connector", "connectors",
+    "slack", "hubspot", "email", "imap", "calendar", "caldav", "tasks",
+})
+
+_PLUMBING_STATUS_TAIL = (
+    r"(?:\s*(?:,|and|&)\s*(?:{names}))*"
+    r"\s+(?:is|are|look(?:s|ing)?|remain(?:s|ing)?)\s+"
+    r"(?:all\s+|still\s+)?"
+    r"(?:ok|okay|healthy|fine|up|up\s+and\s+running|running(?:\s+fine|\s+well|\s+normally)?"
+    r"|working(?:\s+fine|\s+well|\s+normally)?|reachable|unreachable|down|failing|broken|offline)\b"
+)
+
+_HOST_JOB_CONTEXT_RE = re.compile(
+    r"\b(?:cron\s*jobs?|host\s+jobs?|scheduled\s+jobs?|automation\s+jobs?)\b",
+    re.IGNORECASE,
+)
+
+
+def match_status_filler(candidate: Candidate,
+                        known_sources=()) -> Optional[str]:
+    """Return a matched rule name if *candidate* is an adapter-health or
+    all-clear status filler claim that code owns, else None (issue #83).
+
+    Checks candidate summary and detail directly (ignoring topic so a
+    neutral topic cannot bypass the guard). Candidates carrying an
+    action are never treated as status-only filler, and candidates
+    grounded in host_jobs evidence are exempt from the adapter-status
+    rule so genuine host-automation alerts pass through.
+    """
+    if candidate.action:
+        return None
+    text = f"{candidate.summary}\n{candidate.detail}".strip()
+    if not text:
+        return None
+    for rule_name, pattern in _ALL_CLEAR_FILLER_RULES:
+        if pattern.search(text):
+            return rule_name
+    evidence_sources = {item.source for item in candidate.evidence}
+    if "host_jobs" in evidence_sources or _HOST_JOB_CONTEXT_RE.search(text):
+        return None
+    names = set(_BASE_ADAPTER_NAMES)
+    for src in known_sources or ():
+        s = str(src).strip().lower()
+        if s and s != "host_jobs":
+            names.add(s)
+    escaped = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    adapter_status_re = re.compile(
+        rf"\b(?:{escaped})" + _PLUMBING_STATUS_TAIL.format(names=escaped),
+        re.IGNORECASE,
+    )
+    if adapter_status_re.search(text):
+        return "adapter_status_claim"
+    return None
+
 
 @dataclass
 class PendingEvidenceCheck:

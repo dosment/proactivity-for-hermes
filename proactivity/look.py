@@ -50,9 +50,13 @@ from .adapters.tasks_local import parse_due_timestamp
 from .delivery import DeliveryRouter
 from . import dedupe
 from . import health as source_health
+from .live_context import (DEFAULT_RECENT_CHAT_HOURS,
+                           RECENT_LIVE_CONTEXT_NOTE,
+                           read_recent_live_context)
 from .gates import (ActionVerdict, Candidate, Judge, PermissionsGate,
                     VerificationGate, VerifiedCandidate,
-                    check_pending_evidence, normalize_category)
+                    check_pending_evidence, match_status_filler,
+                    normalize_category)
 from .preferences import Preferences, _match_entry
 from .state import StateStore
 
@@ -70,6 +74,7 @@ PENDING_REMIND_COOLDOWN = 48 * 3600.0   # at most one reminder per 48h
 PENDING_DEADLINE_GRACE = 48 * 3600.0    # expire this long past deadline
 PENDING_TTL = 21 * 86400.0              # expire undated decisions
 PENDING_UNDATED_REMIND_COOLDOWN = 7 * 86400.0  # undated: weekly, not 48h
+PENDING_UNDATED_MAX_NUDGES = 2          # rest quietly after N nudges (#86)
 PENDING_REVIEW_LIMIT = 25               # evidence fetches per look
 PENDING_MIN_HORIZON_HOURS = 24.0
 
@@ -166,7 +171,8 @@ class LookReport:
     # confirm (issue #4): {"id", "summary", "action"} dicts.
     to_execute: list = field(default_factory=list)
     dropped: int = 0
-    rejected: int = 0          # refused on evidence grounds (issue #5)
+    rejected: int = 0          # refused on evidence/filler grounds (#5, #83)
+    rejected_status_filler: int = 0  # adapter-health / all-clear filler (#83)
     invalid_candidates: int = 0  # malformed dicts skipped (issue #25)
     held: int = 0
     blocked_by_preferences: int = 0
@@ -231,6 +237,7 @@ class LookReport:
             "captured": self.captured,
             "dropped": self.dropped,
             "rejected": self.rejected,
+            "rejected_status_filler": self.rejected_status_filler,
             "invalid_candidates": self.invalid_candidates,
             "held": self.held,
             "blocked_by_preferences": self.blocked_by_preferences,
@@ -269,10 +276,17 @@ class LookEngine:
                  tz=None,
                  artifacts_dir: Optional[Path] = None,
                  prefs_file=None,
-                 day_rules: Optional[dict] = None):
+                 day_rules: Optional[dict] = None,
+                 undated_max_nudges: int = PENDING_UNDATED_MAX_NUDGES,
+                 hermes_state_db: Optional[Path] = None,
+                 recent_chat_hours: float = DEFAULT_RECENT_CHAT_HOURS):
         self.state = state
         # window -> allowed cron day numbers (0=Sunday); issue #59.
         self.day_rules = dict(day_rules or {})
+        self.undated_max_nudges = max(1, int(undated_max_nudges))
+        self.hermes_state_db = Path(hermes_state_db) \
+            if hermes_state_db is not None else None
+        self.recent_chat_hours = max(0.0, float(recent_chat_hours))
         # PROACTIVITY.md writer for auto-tune (issue #54). Without one
         # the engine never changes preferences on its own.
         self.prefs_file = prefs_file
@@ -542,7 +556,8 @@ class LookEngine:
         """
         now = time.time()
         last = entry.get("last_reminded_ts")
-        reminded = int(entry.get("remind_count") or 0) > 0
+        remind_count = int(entry.get("remind_count") or 0)
+        reminded = remind_count > 0
         text = " ".join([
             entry["summary"],
             str((entry.get("action") or {}).get("description", "")),
@@ -558,6 +573,10 @@ class LookEngine:
                 expiries.append({"entry": entry, "reason": "ttl"})
                 return
         if blocked:
+            return
+        if remind_count >= self.undated_max_nudges:
+            # Issue #86 (epistemic humility): unanswered undated offers
+            # cap out after undated_max_nudges and rest quietly until TTL.
             return
         if age < PENDING_REMIND_AFTER:
             return
@@ -880,6 +899,19 @@ class LookEngine:
             ]
             if carry:
                 brief["carry_forwards"] = carry
+        # Issue #87 (Option 1): read-only recent live-chat check so
+        # scheduled and urgent looks do not ping about items the user
+        # just discussed or resolved in a live session.
+        if window != "lookback" and self.hermes_state_db is not None \
+                and self.recent_chat_hours > 0:
+            recent_live = read_recent_live_context(
+                self.hermes_state_db,
+                window_hours=self.recent_chat_hours,
+                now=now,
+            )
+            if recent_live:
+                brief["recent_live_context"] = recent_live
+                brief["recent_live_context_note"] = RECENT_LIVE_CONTEXT_NOTE
         return brief
 
     def collect_brief(self, window: str) -> dict:
@@ -1154,9 +1186,20 @@ class LookEngine:
 
         # Preferences enforcement: never-surface topics die here, in code,
         # regardless of what the model proposed.
+        # Issue #83: adapter-health and all-clear filler candidates are
+        # rejected outright in code regardless of cited evidence or topic.
         visible: list[Candidate] = []
         blocked_topics: list[str] = []
+        known_sources = list(self.adapters.keys())
         for cand in candidates:
+            filler_rule = match_status_filler(cand, known_sources=known_sources)
+            if filler_rule is not None:
+                report.rejected += 1
+                report.rejected_status_filler += 1
+                self.state.log(
+                    "info", "candidate_rejected_status_filler",
+                    f"window={window} rule={filler_rule}: {cand.summary}")
+                continue
             topic = self.preferences.blocked_by(self._block_text(cand))
             if topic is not None:
                 report.blocked_by_preferences += 1
@@ -1167,7 +1210,7 @@ class LookEngine:
         gate = VerificationGate(self.adapters)
         outcome = gate.check(visible, judge=judge, context=context)
         report.dropped = len(outcome.dropped)
-        report.rejected = len(outcome.rejected)
+        report.rejected += len(outcome.rejected)
         report.changed = list(outcome.changed)
         for cand in outcome.rejected:
             self.state.log("info", "candidate_rejected",

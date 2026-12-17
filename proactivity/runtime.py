@@ -17,7 +17,7 @@ from typing import Optional
 
 from .adapters import build_adapters
 from .adapters.tasks_local import parse_due_timestamp
-from .config import Config
+from .config import Config, resolve_hermes_home
 from .delivery import DeliveryRouter, hermes_transport
 from .gates import (check_pending_evidence, normalize_category,
                     normalize_topic)
@@ -63,6 +63,9 @@ class PluginRuntime:
                 f"route {self.config.delivery_route!r} cannot be "
                 "served by post_message in a live chat; using chat")
             self.router.route = "chat"
+        hermes_home = resolve_hermes_home(ctx, self.config)
+        hermes_state_db = (hermes_home / "state.db") \
+            if hermes_home is not None else None
         self.engine = LookEngine(
             state=self.state,
             adapters=self.adapters,
@@ -79,10 +82,14 @@ class PluginRuntime:
             day_rules={w: self.config.days_for(w)
                        for w in list(self.config.look_times) + ["urgent"]
                        if self.config.days_for(w)},
+            undated_max_nudges=self.config.undated_max_nudges,
+            hermes_state_db=hermes_state_db,
+            recent_chat_hours=self.config.recent_chat_hours,
         )
         self.cron_backend = None
         self.cron_lines: list[str] = []
         self._cron_needs_retry = False
+        self._cron_retry_failures = 0
         self._fp_stop = threading.Event()
         self._fp_thread: Optional[threading.Thread] = None
 
@@ -98,9 +105,11 @@ class PluginRuntime:
                 self.state.set_watermark(name, now)
         if self.ctx is not None:
             self.cron_backend, self.cron_lines = register_triggers(
-                self.ctx, self.config, self.state)
+                self.ctx, self.config, self.state, initial_load=True)
             self._cron_needs_retry = isinstance(
                 self.cron_backend, ManifestCronBackend)
+            if not self._cron_needs_retry:
+                self._cron_retry_failures = 0
             for line in self.cron_lines:
                 self.state.log("info", "cron_registration", line)
         self._maybe_start_fingerprint_thread()
@@ -190,6 +199,67 @@ class PluginRuntime:
         """Re-read PROACTIVITY.md so mid-session edits apply at once."""
         self.preferences = self.prefs_file.load()
         self.engine.preferences = self.preferences
+
+    def render_system_prompt_section(self, session_info=None) -> str:
+        """Compact, cache-friendly live-chat guidance registered with
+        Hermes's register_system_prompt_section API (issue #85).
+
+        Returns an empty string for cron sessions (which already preload
+        proactivity:proactivity), or when proactivity is paused or off.
+        """
+        info = session_info if isinstance(session_info, dict) \
+            or hasattr(session_info, "get") else {}
+        if str(info.get("platform") or "").strip().lower() == "cron":
+            return ""
+        if str(info.get("session_id") or "").startswith("cron_"):
+            return ""
+        if self.ctx is not None:
+            cron_exec = getattr(self.ctx, "current_cron_execution", None)
+            if callable(cron_exec):
+                try:
+                    if cron_exec():
+                        return ""
+                except Exception:
+                    pass
+        try:
+            self.refresh_preferences()
+        except Exception:
+            pass
+        if self.preferences.level == "off" or self.preferences.is_paused():
+            return ""
+
+        permits = ", ".join(sorted(self.preferences.permits)) \
+            if self.preferences.permits else "none (ask before acting)"
+        lines = [
+            "## Proactivity (live chat)",
+            "In-turn follow-through: when this chat surfaces an imminent "
+            "deadline, commitment, or obvious next step, execute permitted "
+            "benign prep (or stage a draft) in the same turn and ask before "
+            "anything consequential. Capture new commitments with "
+            "`proactivity_upsert_task` and mark resolved pings with "
+            "`proactivity_feedback`.",
+            "Steering & feedback: when the user steers what to surface "
+            "(\"stop telling me about X\", \"less of Y\", \"pause until "
+            "Monday\", \"Jordan is my boss\", \"track goal ...\", \"you can "
+            "do Z without asking\"), call `proactivity_update_preferences` "
+            "now. On reactions (\"already handled\", \"not useful\", "
+            "\"useful\", \"undo\"), look up `delivered_id` via "
+            "`proactivity_activity_log` then call `proactivity_feedback` "
+            "(or `proactivity_undo_tune`).",
+            "Parked decisions: on replies like \"yes, go ahead\", \"skip "
+            "that\", or \"remind me Friday\", call `proactivity_list_pending` "
+            "first and resolve via `proactivity_resolve_pending` (ask to "
+            "disambiguate if two or more match).",
+            f"Current state: level={self.preferences.level}; "
+            f"standing permits={permits}.",
+        ]
+        if self.preferences.goals:
+            shown = self.preferences.goals[:5]
+            goal_str = "; ".join(g[:80] for g in shown)
+            if len(self.preferences.goals) > 5:
+                goal_str += f" (+{len(self.preferences.goals) - 5} more)"
+            lines.append(f"Active goals: {goal_str}.")
+        return "\n".join(lines)
 
     # -- tools -----------------------------------------------------------------
 
@@ -289,6 +359,7 @@ class PluginRuntime:
             "urgent_enabled": urgent_enabled,
             "urgent_coverage": urgent_coverage,
             "cron": self.cron_lines,
+            "cron_health": self._cron_health_status(),
             "schedule": self._schedule_status(),
         }
         if urgent_passthrough:
@@ -329,7 +400,7 @@ class PluginRuntime:
         return out
 
     def _coverage_status(self) -> dict:
-        """What each source can and cannot see (issue #60)."""
+        """What each source can and cannot see (issues #60, #84)."""
         out: dict[str, dict] = {}
         for name, adapter in self.adapters.items():
             try:
@@ -338,6 +409,11 @@ class PluginRuntime:
                 cov = None
             if cov:
                 out[name] = cov
+        if "host_jobs" not in out:
+            out["host_jobs"] = {
+                "sees": "none (not in scope)",
+                "cannot_see": "host cron jobs and their execution outputs",
+            }
         return out
 
     def _source_health_status(self) -> dict:
@@ -368,6 +444,23 @@ class PluginRuntime:
             entry["held_items"] = held.get(name, 0)
             out[name] = entry
         return out
+
+    def _cron_health_status(self) -> dict:
+        """Cron registration health for status (issue #82): ok when
+        dispatched, deferred while awaiting the first session-start
+        retry after a startup race, failing once a retry also fails."""
+        dispatch_failures = self.state.count_run_log(
+            "cron_dispatch_failed", level="error")
+        if self._cron_needs_retry:
+            state = "failing" if self._cron_retry_failures > 0 else "deferred"
+        else:
+            state = "ok"
+        return {
+            "state": state,
+            "needs_retry": self._cron_needs_retry,
+            "retry_failures": self._cron_retry_failures,
+            "dispatch_failures": dispatch_failures,
+        }
 
     def tool_collect_brief(self, params: dict) -> str:
         window = params.get("window", "morning")
@@ -1235,19 +1328,20 @@ class PluginRuntime:
                        str(kwargs.get("session_id", "")))
         if self._cron_needs_retry and self.ctx is not None:
             # If register(ctx) ran before Hermes built-in tools were
-            # registered and fell back to cron-jobs.json, retry once now
-            # that a live session is starting.
-            self._cron_needs_retry = False
+            # registered and fell back to cron-jobs.json, keep retrying
+            # on session start until dispatch actually succeeds (#82).
             manifest_path = (
                 self.cron_backend.path
                 if isinstance(self.cron_backend, ManifestCronBackend)
                 else None
             )
             backend, lines = register_triggers(
-                self.ctx, self.config, self.state)
+                self.ctx, self.config, self.state, initial_load=False)
+            self.cron_backend = backend
+            self.cron_lines = lines
             if not isinstance(backend, ManifestCronBackend):
-                self.cron_backend = backend
-                self.cron_lines = lines
+                self._cron_needs_retry = False
+                self._cron_retry_failures = 0
                 for line in lines:
                     self.state.log("info", "cron_registration_retry", line)
                 if manifest_path is not None:
@@ -1255,6 +1349,9 @@ class PluginRuntime:
                         manifest_path.unlink(missing_ok=True)
                     except OSError:
                         pass
+            else:
+                self._cron_needs_retry = True
+                self._cron_retry_failures += 1
 
     def hook_session_end(self, **kwargs) -> None:
         """Queue the finished session for its quiet look-back.

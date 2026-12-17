@@ -638,6 +638,11 @@ def desired_jobs(config: Config,
     return jobs
 
 
+class CronToolUnavailableError(RuntimeError):
+    """Raised when neither cronjob_manage nor cronjob is registered yet
+    in the host (expected during early plugin-load startup races, #82)."""
+
+
 class CronBackend:
     def register(self, jobs: list[dict]) -> list[str]:
         """Register jobs; return human-readable status lines."""
@@ -721,7 +726,7 @@ class DispatchCronBackend(CronBackend):
             return result
         if last_exc is not None:
             raise last_exc
-        raise RuntimeError("no cron management tool answered")
+        raise CronToolUnavailableError("no cron management tool answered")
 
     def _call(self, args: dict):
         """Dispatch one create/update/remove, retrying once without
@@ -881,8 +886,16 @@ class ManifestCronBackend(CronBackend):
         ]
 
 
-def register_triggers(ctx, config: Config, state) -> tuple[CronBackend, list]:
-    """Try the dispatch backend; fall back to the manifest backend."""
+def register_triggers(ctx, config: Config, state, *,
+                      initial_load: bool = False) -> tuple[CronBackend, list]:
+    """Try the dispatch backend; fall back to the manifest backend.
+
+    On initial plugin load (issue #82), register(ctx) can run before
+    Hermes registers its built-in cron tools. That startup race logs at
+    info (cron_dispatch_deferred) so the session-start retry can settle
+    it quietly; any other dispatch error or any failed retry logs at
+    error (cron_dispatch_failed).
+    """
     monitor_script = None
     urgent_monitor_script = None
     scripts_dir = resolve_scripts_dir(ctx, config)
@@ -907,6 +920,9 @@ def register_triggers(ctx, config: Config, state) -> tuple[CronBackend, list]:
         lines = backend.register(jobs)
         return backend, lines
     except Exception as exc:
-        state.log("error", "cron_dispatch_failed", str(exc))
+        if initial_load and isinstance(exc, CronToolUnavailableError):
+            state.log("info", "cron_dispatch_deferred", str(exc))
+        else:
+            state.log("error", "cron_dispatch_failed", str(exc))
         backend = ManifestCronBackend(config.data_dir)
         return backend, backend.register(jobs)

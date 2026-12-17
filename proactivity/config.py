@@ -48,6 +48,32 @@ def default_data_dir(ctx=None) -> Path:
     return base / "plugin-data" / "proactivity"
 
 
+def resolve_hermes_home(ctx=None,
+                        config: Optional["Config"] = None) -> Optional[Path]:
+    """Locate the profile-scoped `<HERMES_HOME>` directory (issues #84, #87).
+
+    Resolves from `ctx.state.data_dir` or `config.data_dir` only when it
+    lives inside `<HERMES_HOME>/plugin-data/<ns>`. Returns None for
+    standalone temp directories used by unit tests so tests never read
+    a live user's `~/.hermes/state.db` or `~/.hermes/cron/`.
+    """
+    if ctx is not None:
+        state = getattr(ctx, "state", None)
+        data_dir = getattr(state, "data_dir", None)
+        if data_dir:
+            p = Path(data_dir).expanduser()
+            if p.parent.name == "plugin-data":
+                return p.parent.parent
+    if config is not None:
+        if config.data_dir.parent.name == "plugin-data":
+            return config.data_dir.parent.parent
+        return None
+    hermes_home = os.environ.get("HERMES_HOME")
+    if hermes_home:
+        return Path(hermes_home).expanduser()
+    return None
+
+
 @dataclass
 class Config:
     data_dir: Path = field(default_factory=default_data_dir)
@@ -72,6 +98,11 @@ class Config:
     dry_run: bool = False
     # How many looks re-verify a held candidate before it expires.
     held_max_attempts: int = 3
+    # Max nudges on an unanswered undated parked decision before it rests
+    # quietly until TTL (issue #86).
+    undated_max_nudges: int = 2
+    # Hours of recent live chat context to inspect in collect_brief (#87).
+    recent_chat_hours: float = 3.0
     # Look-ahead hours per scheduled window (issue #34).
     lookahead_hours: dict = field(default_factory=lambda: {
         "morning": 36.0,
@@ -186,6 +217,20 @@ class Config:
                     1, int(raw["held_max_attempts"]))
             except (TypeError, ValueError):
                 errors.append("held_max_attempts is not a number; "
+                              "keeping the default")
+        if "undated_max_nudges" in raw:
+            try:
+                self.undated_max_nudges = max(
+                    1, int(raw["undated_max_nudges"]))
+            except (TypeError, ValueError):
+                errors.append("undated_max_nudges is not a number; "
+                              "keeping the default")
+        if "recent_chat_hours" in raw:
+            try:
+                self.recent_chat_hours = max(
+                    0.0, float(raw["recent_chat_hours"]))
+            except (TypeError, ValueError):
+                errors.append("recent_chat_hours is not a number; "
                               "keeping the default")
         if "lookahead_hours" in raw and isinstance(raw["lookahead_hours"], dict):
             for window, hours in raw["lookahead_hours"].items():

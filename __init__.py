@@ -233,6 +233,32 @@ def register(ctx):
     except Exception as exc:
         runtime.state.log("error", "skill_registration_failed", str(exc))
 
+    # Inject a compact system-prompt section in ordinary live chats so
+    # in-turn proactivity, steering, feedback, and pending-decision
+    # replies work without manually loading the skill (issue #85).
+    register_prompt_section = getattr(
+        ctx, "register_system_prompt_section", None)
+    if callable(register_prompt_section):
+        try:
+            register_prompt_section(
+                "proactivity_live",
+                runtime.render_system_prompt_section,
+                position="after_memory",
+                max_chars=1500,
+            )
+        except TypeError:
+            try:
+                register_prompt_section(
+                    "proactivity_live",
+                    runtime.render_system_prompt_section,
+                )
+            except Exception as exc:
+                runtime.state.log(
+                    "error", "prompt_section_registration_failed", str(exc))
+        except Exception as exc:
+            runtime.state.log(
+                "error", "prompt_section_registration_failed", str(exc))
+
     # Release the SQLite connection when Hermes unloads the plugin
     # (reload, disable, profile teardown); issue #24.
     try:
