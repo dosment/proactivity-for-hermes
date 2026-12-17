@@ -1,18 +1,24 @@
 """Slack source adapter over the Slack Web API, standard library only (#47).
 
-Designed around a Slack bot token (`xoxb-...`, reusing Hermes's existing
-`SLACK_BOT_TOKEN` by default). Sees channels the bot has been invited to
-(and optionally DMs with the bot) — not personal coworker DMs or
-uninvited channels.
+Supports both a Slack bot token (`xoxb-...`, reusing Hermes's existing
+`SLACK_BOT_TOKEN` by default) and a Slack user token (`xoxp-...`, e.g.
+`SLACK_USER_TOKEN`). Can watch an explicit list of channels or auto-discover
+every non-archived public/private channel the token is a member of.
 
 Config (under `adapters.slack` in config.json):
-  token_env:       env var holding the bot token (default "SLACK_BOT_TOKEN")
-  channels:        list of channel IDs to watch (e.g. ["C0123456789"])
-  include_threads: poll replies on active threads (default true)
-  include_bot_dms: discover bot DMs via conversations.list(types=im) (default false)
-  ignore_bots:     skip bot-authored messages (default true)
-  ignore_user_ids: optional list of user IDs to ignore
-  base_url:        API root (default "https://slack.com/api")
+  token_env:             env var holding the Slack token (default "SLACK_BOT_TOKEN")
+  channels:              list of channel IDs to watch (e.g. ["C0123456789"])
+  all_channels:          auto-discover all member channels via conversations.list
+                         (default false; merged with any explicit `channels`)
+  exclude_channels:      channel IDs or names (with or without `#`) to skip
+  channel_discovery_ttl: seconds to cache discovered channels (default 300)
+  include_threads:       poll replies on active threads (default true)
+  include_dms:           discover 1:1 DMs via conversations.list(types=im) (default false)
+  include_bot_dms:       legacy alias for `include_dms` (default false)
+  ignore_bots:           skip bot-authored messages (default true)
+  ignore_self:           skip messages from the token's own user (defaults to `ignore_bots`)
+  ignore_user_ids:       optional list of user IDs to ignore
+  base_url:              API root (default "https://slack.com/api")
 """
 
 from __future__ import annotations
@@ -64,11 +70,30 @@ class SlackAdapter(SourceAdapter):
 
     def __init__(self, settings: dict, state=None):
         self.token_env = str(settings.get("token_env", "SLACK_BOT_TOKEN"))
+        raw_token_type = str(settings.get("token_type") or "").strip().lower()
+        self._token_type_override: Optional[str] = (
+            raw_token_type if raw_token_type in ("user", "bot") else None
+        )
         self.channels = [str(c).strip() for c in (settings.get("channels") or [])
                          if str(c).strip()]
+        self.all_channels = bool(settings.get("all_channels", False))
+        self.exclude_channels = [
+            str(c).strip() for c in (settings.get("exclude_channels") or [])
+            if str(c).strip()
+        ]
+        self._exclude_ids = set(self.exclude_channels)
+        self._exclude_names = {
+            c.lstrip("#").lower() for c in self.exclude_channels
+        }
+        self.channel_discovery_ttl = max(
+            0.0, float(settings.get("channel_discovery_ttl", 300.0)))
         self.include_threads = bool(settings.get("include_threads", True))
         self.include_bot_dms = bool(settings.get("include_bot_dms", False))
+        self.include_dms = bool(
+            settings.get("include_dms", self.include_bot_dms))
         self.ignore_bots = bool(settings.get("ignore_bots", True))
+        self.ignore_self = bool(
+            settings.get("ignore_self", self.ignore_bots))
         self.ignore_user_ids = {
             str(u).strip() for u in (settings.get("ignore_user_ids") or [])
             if str(u).strip()
@@ -84,24 +109,99 @@ class SlackAdapter(SourceAdapter):
         # In-memory active-thread fallback when instantiated without StateStore.
         self._mem_threads: dict[str, dict[str, float]] = {}
         self.last_overflow: int = 0
-        # Hermes Tier-1 strips SLACK_BOT_TOKEN from child subprocesses even
-        # with env_passthrough, so SlackAdapter supports in-process gateway
-        # fingerprinting into state.db (#47, #50 live pass).
-        self.urgent_monitor = bool(settings.get("urgent_monitor", bool(self.channels)))
+        # Hermes Tier-1 strips SLACK_BOT_TOKEN (and SLACK_USER_TOKEN) from
+        # child subprocesses even with env_passthrough, so SlackAdapter
+        # supports in-process gateway fingerprinting into state.db (#47, #50).
+        has_targets = bool(
+            self.channels or self.all_channels or self.include_dms)
+        self.urgent_monitor = bool(settings.get("urgent_monitor", has_targets))
         # Test seam: callable(api_method, params_dict) -> parsed JSON dict.
         self._request = settings.get("_request")
         self._user_cache: dict[str, str] = {}
         self._channel_names: dict[str, str] = {}
         self._names_failed = False
         self._names_retry_at = 0.0
+        self._discovered_channels: Optional[list[str]] = None
+        self._discovered_at: float = 0.0
+        self._discovery_failed = False
+        self._discovery_retry_at = 0.0
         self._bot_user_id: Optional[str] = None
+        self._auth_is_user: Optional[bool] = None
         self._auth_checked = False
+
+    def _is_user_token(self) -> bool:
+        if self._token_type_override is not None:
+            return self._token_type_override == "user"
+        token = os.environ.get(self.token_env) or ""
+        if token.startswith("xoxp-"):
+            return True
+        if token.startswith("xoxb-"):
+            return False
+        if self._auth_is_user is not None:
+            return self._auth_is_user
+        return "USER" in self.token_env.upper()
+
+    def _is_excluded(self, channel_id: str, name: Optional[str] = None) -> bool:
+        if channel_id in self._exclude_ids:
+            return True
+        resolved = name if name is not None else self._channel_names.get(channel_id)
+        if resolved and resolved.lstrip("#").lower() in self._exclude_names:
+            return True
+        return False
 
     def _channel_label(self, channel_id: str) -> str:
         return f"#{self._channel_names[channel_id]}" \
             if self._channel_names.get(channel_id) else channel_id
 
     _NAME_RETRY_SECONDS = 600.0
+
+    def _paginated_channels(self, types: str) -> list[dict]:
+        """Follow `conversations.list` cursor pagination up to `max_pages`."""
+        all_channels: list[dict] = []
+        cursor: Optional[str] = None
+        for _ in range(self.max_pages):
+            params: dict[str, Any] = {
+                "types": types,
+                "exclude_archived": "true",
+                "limit": 200,
+            }
+            if cursor:
+                params["cursor"] = cursor
+            data = self._api("conversations.list", params)
+            all_channels.extend(data.get("channels") or [])
+            meta = data.get("response_metadata") or {}
+            next_cursor = str(meta.get("next_cursor") or "").strip()
+            if not next_cursor:
+                return all_channels
+            cursor = next_cursor
+        return all_channels
+
+    def _discover_member_channels(self, force: bool = False) -> list[str]:
+        """Return cached or freshly discovered non-archived member channels."""
+        now = time.time()
+        if (
+            not force
+            and self._discovered_channels is not None
+            and self.channel_discovery_ttl > 0.0
+            and (now - self._discovered_at) < self.channel_discovery_ttl
+        ):
+            return list(self._discovered_channels)
+        raw = self._paginated_channels("public_channel,private_channel")
+        found: list[str] = []
+        for ch in raw:
+            if not ch.get("is_member"):
+                continue
+            cid = str(ch.get("id") or "").strip()
+            if not cid:
+                continue
+            name = str(ch.get("name") or "").strip()
+            if name:
+                self._channel_names[cid] = name
+            if cid not in found:
+                found.append(cid)
+        self._discovered_channels = found
+        self._discovered_at = now
+        return list(found)
 
     def _resolve_channel_names(self) -> None:
         """Best-effort conversations.info lookups (needs channels:read /
@@ -131,28 +231,113 @@ class SlackAdapter(SourceAdapter):
             name = (data.get("channel") or {}).get("name")
             self._channel_names[cid] = str(name) if name else ""
 
+    def _try_discover_for_coverage(self) -> None:
+        """Best-effort channel discovery for coverage(live=True)."""
+        if not self.all_channels or self._discovery_failed:
+            return
+        if time.time() < self._discovery_retry_at:
+            return
+        try:
+            self._discover_member_channels()
+        except Exception as exc:
+            from ..health import classify_error
+            text = str(exc).lower()
+            if classify_error(exc)[0] == "auth" or "missing_scope" in text:
+                self._discovery_failed = True
+            else:
+                self._discovery_retry_at = (
+                    time.time() + self._NAME_RETRY_SECONDS
+                )
+
+    def _effective_watched_channels(self) -> list[str]:
+        """Configured + discovered channels after applying exclude_channels."""
+        merged: list[str] = []
+        for cid in self.channels:
+            if cid not in merged and not self._is_excluded(cid):
+                merged.append(cid)
+        if self.all_channels and self._discovered_channels:
+            for cid in self._discovered_channels:
+                if cid not in merged and not self._is_excluded(cid):
+                    merged.append(cid)
+        return merged
+
     def coverage(self, live: bool = False) -> Optional[dict]:
         if live:
+            self._try_discover_for_coverage()
             self._resolve_channel_names()
-        labels = [self._channel_label(c) for c in self.channels]
+
+        is_user = self._is_user_token()
+        actor = "you're in" if is_user else "the bot is in"
+        watched = self._effective_watched_channels()
+        labels = [self._channel_label(c) for c in watched]
         n = len(labels)
-        if n:
-            sees = (f"{n} channel{'s' if n != 1 else ''} the bot is in: "
-                    + ", ".join(labels))
+        if n > 10:
+            shown = ", ".join(labels[:8]) + f" (+{n - 8} more)"
+        else:
+            shown = ", ".join(labels)
+
+        if self.all_channels:
+            if n:
+                sees = (f"all {n} channel{'s' if n != 1 else ''} {actor}: "
+                        + shown)
+            else:
+                sees = f"all channels {actor}"
+            if self.exclude_channels:
+                sees += f" (excluding {len(self.exclude_channels)})"
+        elif n:
+            sees = f"{n} channel{'s' if n != 1 else ''} {actor}: {shown}"
         else:
             sees = "no channels (none configured)"
-        if self.include_bot_dms:
-            sees += ", plus DMs with the bot"
-        dms = "coworker DMs" if self.include_bot_dms else "DMs"
-        return {
-            "sees": sees,
-            "cannot_see": (f"{dms}, channels the bot has not been invited "
-                           "to (including private ones), and @mentions of "
-                           "you outside the watched channels"),
-        }
+
+        if self.include_dms:
+            sees += ", plus DMs" if is_user else ", plus DMs with the bot"
+
+        if is_user:
+            blind_spots: list[str] = []
+            if not self.include_dms:
+                blind_spots.append("DMs")
+            if self.all_channels:
+                blind_spots.append(
+                    "channels you haven't joined (including private ones)")
+                if self.exclude_channels:
+                    blind_spots.append("excluded channels")
+            else:
+                blind_spots.append(
+                    "channels not in the watched list "
+                    "(including unjoined private ones)")
+                blind_spots.append(
+                    "@mentions of you outside the watched channels")
+            if len(blind_spots) > 1:
+                cannot_see = (", ".join(blind_spots[:-1])
+                              + ", and " + blind_spots[-1])
+            else:
+                cannot_see = blind_spots[0]
+        else:
+            dms = "coworker DMs" if self.include_dms else "DMs"
+            if self.all_channels:
+                extra = (
+                    ", excluded channels" if self.exclude_channels else ""
+                )
+                cannot_see = (
+                    f"{dms}, channels the bot has not been invited "
+                    f"to (including private ones){extra}"
+                )
+            else:
+                cannot_see = (
+                    f"{dms}, channels the bot has not been invited "
+                    "to (including private ones), and @mentions of "
+                    "you outside the watched channels"
+                )
+        return {"sees": sees, "cannot_see": cannot_see}
 
     def estimated_calls_per_look(self) -> str:
-        n = max(1, len(self.channels))
+        watched = self._effective_watched_channels()
+        if self.all_channels:
+            if watched:
+                return (f"~1 list + {len(watched)} history + replies + "
+                        "1 fetch/verified item")
+            return "~1 list + N history + replies + 1 fetch/verified item"
+        n = max(1, len(watched))
         return f"~{n} history + replies + 1 fetch/verified item"
 
     def _api(self, method: str, params: Optional[dict[str, Any]] = None) -> dict:
@@ -203,13 +388,14 @@ class SlackAdapter(SourceAdapter):
         if self._auth_checked:
             return self._bot_user_id
         self._auth_checked = True
-        if not self.ignore_bots:
+        if not self.ignore_self:
             return None
         try:
             data = self._api("auth.test")
             uid = data.get("user_id")
             if uid:
                 self._bot_user_id = str(uid)
+                self._auth_is_user = not bool(data.get("bot_id"))
         except SourceUnavailable:
             # Non-fatal if auth.test isn't available; bot_id filtering still works.
             pass
@@ -248,9 +434,10 @@ class SlackAdapter(SourceAdapter):
         user_id = str(msg.get("user") or "")
         if user_id and user_id in self.ignore_user_ids:
             return True
-        bot_uid = self._ensure_bot_user_id()
-        if self.ignore_bots and bot_uid and user_id == bot_uid:
-            return True
+        if self.ignore_self:
+            auth_uid = self._ensure_bot_user_id()
+            if auth_uid and user_id == auth_uid:
+                return True
         if not str(msg.get("text") or "").strip():
             return True
         return False
@@ -298,15 +485,18 @@ class SlackAdapter(SourceAdapter):
         )
 
     def _target_channels(self) -> list[str]:
-        chans = list(self.channels)
-        if self.include_bot_dms:
-            data = self._api(
-                "conversations.list",
-                {"types": "im", "exclude_archived": "true", "limit": 100},
-            )
-            for ch in data.get("channels") or []:
+        chans: list[str] = []
+        for cid in self.channels:
+            if cid not in chans and not self._is_excluded(cid):
+                chans.append(cid)
+        if self.all_channels:
+            for cid in self._discover_member_channels():
+                if cid not in chans and not self._is_excluded(cid):
+                    chans.append(cid)
+        if self.include_dms:
+            for ch in self._paginated_channels("im"):
                 cid = str(ch.get("id") or "").strip()
-                if cid and cid not in chans:
+                if cid and cid not in chans and not self._is_excluded(cid):
                     chans.append(cid)
         return chans
 

@@ -214,6 +214,8 @@ directory to override defaults:
     "slack": {
       "token_env": "SLACK_BOT_TOKEN",
       "channels": ["C0123456789"],
+      "all_channels": false,
+      "exclude_channels": [],
       "include_threads": true,
       "ignore_bots": true
     },
@@ -351,22 +353,29 @@ directory to override defaults:
   }
   ```
 
-- **Native Slack (`adapters.slack`, bot token):** Reuses Hermes's
-  `SLACK_BOT_TOKEN` (`xoxb-...`) by default (`token_env`). Watches
-  channels the bot has been invited to (`channels: ["C0123456789"]`),
-  walks active thread replies (`include_threads: true`), optionally
-  discovers bot DMs (`include_bot_dms: false`), and filters bot/join
-  noise. Required bot scopes: `channels:history`, `groups:history`
-  (private channels), optional `im:history` and `users:read`, plus
-  optional `channels:read` / `groups:read` so status and the coverage
-  note can show channel names instead of IDs.
+- **Native Slack (`adapters.slack`, bot or user token):** Reuses Hermes's
+  `SLACK_BOT_TOKEN` (`xoxb-...`) by default, or set
+  `"token_env": "SLACK_USER_TOKEN"` (`xoxp-...`) to read every channel
+  you're in. Watch an explicit `channels` list (`["C0123456789"]`), or
+  set `"all_channels": true` to auto-discover all non-archived public
+  and private channels the token is a member of (with optional
+  `"exclude_channels": ["social", "C0999999999"]` by name or ID).
+  Walks active thread replies (`include_threads: true`), optionally
+  discovers 1:1 DMs (`include_dms: false`, legacy alias
+  `include_bot_dms`), and filters bot/join noise (`ignore_bots: true`)
+  and your own messages (`ignore_self`, defaults to `ignore_bots`).
+  Required scopes: `channels:history`, `groups:history` (private
+  channels), `channels:read` / `groups:read` (for `all_channels` and
+  channel names), and optional `im:read` / `im:history` and
+  `users:read`.
 
-  **What a bot token cannot see:** your DMs with coworkers, channels
-  (public or private) the bot has not been invited to, and @mentions
-  of you anywhere outside the watched channels. "Be proactive about
-  Slack" means "about these channels". Status prints this boundary
-  per source, and the first scheduled look after a source is added
-  carries a one-time coverage note saying the same.
+  **Visibility boundary:** With a bot token, Slack sees only channels
+  the bot has been invited to (and optional bot DMs) — not coworker DMs
+  or uninvited channels. With a user token + `all_channels: true`, it
+  sees every channel you're a member of (minus `exclude_channels`, plus
+  optional `include_dms`). Status prints this boundary per source, and
+  the first scheduled look after a source is added carries a one-time
+  coverage note saying the same.
 - **Native HubSpot (`adapters.hubspot`, service key):** Uses a HubSpot
   Private App access token from `HUBSPOT_ACCESS_TOKEN` (`token_env`).
   Watches `objects` (`["deals", "tasks"]`, optional `"tickets"`),
@@ -378,11 +387,12 @@ directory to override defaults:
   CalDAV (`PROPFIND getctag/getetag`), HubSpot (`limit=1` descending
   `hs_lastmodifieddate`), and gateway-refreshed `source_fingerprints` in
   `state.db` (covering Slack and MCP/tool connectors). Because Hermes
-  always strips Tier-1 secrets like `SLACK_BOT_TOKEN` (and `EMAIL_PASSWORD`)
+  always strips Tier-1 secrets like `SLACK_BOT_TOKEN`, `SLACK_USER_TOKEN`,
+  and `EMAIL_PASSWORD`
   from child subprocesses even if listed in `terminal.env_passthrough`,
   `SlackAdapter` automatically refreshes its channel-head fingerprint
   in-process on the gateway daemon thread — no `env_passthrough` entry is
-  needed for `SLACK_BOT_TOKEN`. For non-Tier-1 remote secrets
+  needed for `SLACK_BOT_TOKEN` or `SLACK_USER_TOKEN`. For non-Tier-1 remote secrets
   (`PROACTIVITY_CALDAV_PASSWORD`, `PROACTIVITY_IMAP_PASSWORD`,
   `HUBSPOT_ACCESS_TOKEN`), add them to `terminal.env_passthrough` in
   `~/.hermes/config.yaml` on multi-profile setups (run

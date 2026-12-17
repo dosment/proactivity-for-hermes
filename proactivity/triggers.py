@@ -245,19 +245,77 @@ def _fingerprint_caldav(cfg):
 def _fingerprint_slack(cfg):
     token_env = cfg.get("token_env", "SLACK_BOT_TOKEN")
     token = os.environ.get(token_env)
-    channels = cfg.get("channels") or []
+    channels = list(cfg.get("channels") or [])
+    all_channels = bool(cfg.get("all_channels", False))
+    include_dms = bool(cfg.get("include_dms", False) or cfg.get("include_bot_dms", False))
+    raw_excl = [str(x).strip() for x in (cfg.get("exclude_channels") or []) if str(x).strip()]
+    excl_ids = set(raw_excl)
+    excl_names = {{x.lstrip("#").lower() for x in raw_excl}}
     base_url = str(cfg.get("base_url", "https://slack.com/api")).rstrip("/")
-    if not token or not channels:
+    if not token or not (channels or all_channels or include_dms):
         return []
-    out = []
-    for cid in channels:
-        qs = urllib.parse.urlencode({{"channel": cid, "limit": 1}})
+
+    def _get(method, params):
+        qs = urllib.parse.urlencode(params)
         req = urllib.request.Request(
-            f"{{base_url}}/conversations.history?{{qs}}", method="GET")
+            f"{{base_url}}/{{method}}?{{qs}}", method="GET")
         req.add_unredirected_header("Authorization", f"Bearer {{token}}")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    target_ids = [cid for cid in channels if cid not in excl_ids]
+    if all_channels:
+        cursor = None
+        for _ in range(10):
+            params = {{
+                "types": "public_channel,private_channel",
+                "exclude_archived": "true",
+                "limit": 200,
+            }}
+            if cursor:
+                params["cursor"] = cursor
+            try:
+                data = _get("conversations.list", params)
+            except Exception:
+                break
+            if not data.get("ok"):
+                break
+            for ch in data.get("channels") or []:
+                if not ch.get("is_member"):
+                    continue
+                cid = str(ch.get("id") or "").strip()
+                cname = str(ch.get("name") or "").strip().lower()
+                if not cid or cid in excl_ids or (cname and cname in excl_names):
+                    continue
+                if cid not in target_ids:
+                    target_ids.append(cid)
+            cursor = str((data.get("response_metadata") or {{}}).get("next_cursor") or "").strip()
+            if not cursor:
+                break
+    if include_dms:
+        cursor = None
+        for _ in range(10):
+            params = {{"types": "im", "exclude_archived": "true", "limit": 200}}
+            if cursor:
+                params["cursor"] = cursor
+            try:
+                data = _get("conversations.list", params)
+            except Exception:
+                break
+            if not data.get("ok"):
+                break
+            for ch in data.get("channels") or []:
+                cid = str(ch.get("id") or "").strip()
+                if cid and cid not in excl_ids and cid not in target_ids:
+                    target_ids.append(cid)
+            cursor = str((data.get("response_metadata") or {{}}).get("next_cursor") or "").strip()
+            if not cursor:
+                break
+
+    out = []
+    for cid in target_ids:
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            data = _get("conversations.history", {{"channel": cid, "limit": 1}})
             if data.get("ok"):
                 msgs = data.get("messages") or []
                 if msgs and msgs[0].get("ts"):
@@ -534,11 +592,25 @@ def ensure_urgent_monitor_script(
         }
     raw_slack = config.adapters.get("slack")
     slack_cfg = None
-    if isinstance(raw_slack, dict) and raw_slack.get("channels") \
+    has_slack_targets = isinstance(raw_slack, dict) and bool(
+        raw_slack.get("channels")
+        or raw_slack.get("all_channels")
+        or raw_slack.get("include_dms")
+        or raw_slack.get("include_bot_dms")
+    )
+    if has_slack_targets \
             and str(raw_slack.get("type", "")).lower() not in ("mcp", "tool"):
         slack_cfg = {
             "token_env": str(raw_slack.get("token_env", "SLACK_BOT_TOKEN")),
             "channels": [str(c) for c in raw_slack.get("channels") or []],
+            "all_channels": bool(raw_slack.get("all_channels", False)),
+            "exclude_channels": [
+                str(c) for c in raw_slack.get("exclude_channels") or []
+            ],
+            "include_dms": bool(
+                raw_slack.get("include_dms", False)
+                or raw_slack.get("include_bot_dms", False)
+            ),
             "base_url": str(raw_slack.get("base_url", "https://slack.com/api")),
         }
     raw_hs = config.adapters.get("hubspot")

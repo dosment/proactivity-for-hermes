@@ -286,14 +286,21 @@ class PluginRuntime:
             if name == "tasks":
                 urgent_coverage[name] = "direct" if urgent_enabled else "off"
             elif name == "slack":
-                # Hermes Tier-1 strips SLACK_BOT_TOKEN from child
-                # subprocesses even when listed in terminal.env_passthrough,
-                # so Slack urgent coverage uses the in-process gateway
-                # fingerprint thread (unless a non-Tier-1 token_env is used).
+                # Hermes Tier-1 strips SLACK_BOT_TOKEN (and SLACK_USER_TOKEN)
+                # from child subprocesses even when listed in
+                # terminal.env_passthrough, so Slack urgent coverage uses the
+                # in-process gateway fingerprint thread (unless a non-Tier-1
+                # custom token_env is used).
                 raw_cfg = self.config.adapters.get("slack") or {}
                 env_key = str(raw_cfg.get("token_env", "SLACK_BOT_TOKEN"))
-                if urgent_enabled and raw_cfg.get("channels"):
-                    if env_key.upper() == "SLACK_BOT_TOKEN":
+                has_targets = bool(
+                    raw_cfg.get("channels")
+                    or raw_cfg.get("all_channels")
+                    or raw_cfg.get("include_dms")
+                    or raw_cfg.get("include_bot_dms")
+                )
+                if urgent_enabled and has_targets:
+                    if env_key.upper() in ("SLACK_BOT_TOKEN", "SLACK_USER_TOKEN"):
                         meta = fp_meta.get(name)
                         if meta and meta.get("updated_ts"):
                             ts_iso = datetime.fromtimestamp(
