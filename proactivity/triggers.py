@@ -442,44 +442,64 @@ if __name__ == "__main__":
 URGENT_PROMPT = (
     "Run the proactivity urgent look now, following the "
     "proactivity:proactivity skill: call proactivity_collect_brief "
-    "with window \"urgent\". Judge the briefed items against a strict "
-    "urgency bar: surface ONLY items that require action or a decision "
-    "before the next scheduled look. Leave non-urgent items out (they "
-    "stay unseen for the next scheduled look). Call "
-    "proactivity_submit_candidates with window \"urgent\", the brief_id, "
-    "your urgent candidates as JSON (empty list if nothing is urgent), "
-    "and delivery_mode \"final_response\". If the report lists "
-    "execute_actions, run each one, call proactivity_resolve_pending "
-    "with \"done\" (or \"failed\") for its id, and call "
-    "proactivity_finalize_report with report_id. If should_deliver is "
-    "false, respond [SILENT] and nothing else. Otherwise, write a short, "
-    "natural message directly to the user in your own voice covering "
-    "ONLY the approved outreach_items — no headings, no numbered or "
-    "bulleted lists, no IDs or slash-command footers."
+    "with window \"urgent\". If the brief reports paused: true or "
+    "quiet_hours: true, respond [SILENT] verbatim and stop. Judge the "
+    "briefed items against a strict urgency bar: surface ONLY items "
+    "that require action or a decision before the next scheduled look. "
+    "Leave non-urgent items out (they stay unseen for the next "
+    "scheduled look). Call proactivity_submit_candidates with window "
+    "\"urgent\", the brief_id, your urgent candidates as JSON (empty "
+    "list if nothing is urgent), and delivery_mode \"final_response\". "
+    "If the report lists execute_actions, run each one, call "
+    "proactivity_resolve_pending with \"done\" (or \"failed\") for "
+    "its id, and call proactivity_finalize_report with report_id. "
+    "If should_deliver is false, respond [SILENT] and nothing else. "
+    "If active_chat_ready is true, compose your short, natural message "
+    "covering ONLY outreach_items, call "
+    "proactivity_deliver_active_chat(report_id, message), and respond "
+    "[SILENT] verbatim if injected is true (otherwise send the message "
+    "normally). If slack_buttons_ready is true, compose your short, "
+    "natural message covering ONLY outreach_items, call "
+    "proactivity_deliver_slack_buttons(report_id, message), and "
+    "respond [SILENT] verbatim if queued is true (otherwise send the "
+    "message normally). Otherwise, write a short, natural message "
+    "directly to the user in your own voice covering ONLY the approved "
+    "outreach_items — no headings, no numbered or bulleted lists, no "
+    "IDs or slash-command footers."
 )
 
 LOOK_PROMPT = (
     "Run the proactivity {window} look now, following the "
     "proactivity:proactivity skill: call proactivity_collect_brief "
-    "with window \"{window}\", judge the briefed items (including any "
-    "carry_forwards from recent chats) against the preferences in the "
-    "brief, and call proactivity_submit_candidates with the brief_id "
-    "from the brief, your candidates as JSON, and delivery_mode "
-    "\"final_response\". Never submit 'all clear' or status-check filler "
-    "when nothing needs attention. If the report lists changed "
-    "candidates, resubmit each once with its fresh_items as the "
-    "evidence, passing the report's follow_up_brief_id as brief_id. "
-    "If the report lists execute_actions, run each one with your tools, "
-    "call proactivity_resolve_pending with decision \"done\" (or "
-    "\"failed\" if it fails) for its id, and then call "
+    "with window \"{window}\". If the brief reports paused: true or "
+    "quiet_hours: true, respond [SILENT] verbatim and stop. Judge the "
+    "briefed items (including any carry_forwards from recent chats) "
+    "against the preferences in the brief, and call "
+    "proactivity_submit_candidates with the brief_id from the brief, "
+    "your candidates as JSON, and delivery_mode \"final_response\". "
+    "Never submit 'all clear' or status-check filler when nothing "
+    "needs attention. If the report lists changed candidates, resubmit "
+    "each once with its fresh_items as the evidence, passing the "
+    "report's follow_up_brief_id as brief_id. If the report lists "
+    "execute_actions, run each one with your tools, call "
+    "proactivity_resolve_pending with decision \"done\" (or \"failed\" "
+    "if it fails) for its id, and then call "
     "proactivity_finalize_report with the report's report_id. "
     "If should_deliver is false, respond [SILENT] verbatim and nothing "
-    "else. Otherwise, write a short, natural message directly to the "
-    "user in your own voice — like a helpful personal assistant DMing "
-    "them — covering ONLY the approved outreach_items (preserving "
-    "truthful done/failed status and casually noting when something "
-    "came from an earlier chat). No headings, no numbered lists or "
-    "bullet logs, no ID tags, and no slash-command footers."
+    "else. If active_chat_ready is true, compose your short, natural "
+    "message covering ONLY outreach_items, call "
+    "proactivity_deliver_active_chat(report_id, message), and respond "
+    "[SILENT] verbatim if injected is true (otherwise send the message "
+    "normally). If slack_buttons_ready is true, compose your short, "
+    "natural message covering ONLY outreach_items, call "
+    "proactivity_deliver_slack_buttons(report_id, message), and "
+    "respond [SILENT] verbatim if queued is true (otherwise send the "
+    "message normally). Otherwise, write a short, natural message "
+    "directly to the user in your own voice — like a helpful personal "
+    "assistant DMing them — covering ONLY the approved outreach_items "
+    "(preserving truthful done/failed status and casually noting when "
+    "something came from an earlier chat). No headings, no numbered "
+    "lists or bullet logs, no ID tags, and no slash-command footers."
 )
 
 LOOKBACK_PROMPT = (
@@ -651,6 +671,9 @@ def desired_jobs(config: Config,
     #   chat's `origin` while preserving `attach_to_session` continuity.
     #   Falls back to None (Hermes default) when no gateway home channel
     #   is configured (e.g. CLI/Desktop-only installs).
+    # - "active_chat": injects into the most recent live chat when
+    #   allow_gateway_injection is enabled; cron deliver falls back to
+    #   the home channel target when injection is unavailable.
     # - "channel": explicit Hermes deliver target in delivery_channel.
     # - "both": `origin,<delivery_channel>`.
     # - "chat": omits deliver so Hermes uses the origin/chat default.
@@ -659,7 +682,7 @@ def desired_jobs(config: Config,
         deliver = config.delivery_channel
     elif config.delivery_route == "both" and config.delivery_channel:
         deliver = f"origin,{config.delivery_channel}"
-    elif config.delivery_route == "home":
+    elif config.delivery_route in ("home", "active_chat"):
         if config.delivery_channel:
             deliver = config.delivery_channel
         elif home_target:
@@ -997,7 +1020,8 @@ def register_triggers(ctx, config: Config, state, *,
         except Exception as exc:
             state.log("warning", "urgent_monitor_script_failed", str(exc))
     home_target = None
-    if config.delivery_route == "home" and not config.delivery_channel:
+    if config.delivery_route in ("home", "active_chat") \
+            and not config.delivery_channel:
         home_target, _ = resolve_home_channel_platform(config, ctx=ctx)
     jobs = desired_jobs(
         config,

@@ -180,3 +180,76 @@ def read_recent_live_context(
                 conn.close()
             except sqlite3.Error:
                 pass
+
+
+def find_most_recent_live_session(
+    state_db_path: Optional[Path],
+    *,
+    window_hours: float = DEFAULT_RECENT_CHAT_HOURS,
+    now: Optional[float] = None,
+) -> Optional[dict[str, Any]]:
+    """Return metadata for the single most recent non-cron, non-hidden
+    conversation in Hermes's state.db (`?mode=ro`) within *window_hours*.
+
+    Returns None when unavailable, empty, or outside the time window.
+    """
+    if state_db_path is None or window_hours <= 0:
+        return None
+    path = Path(state_db_path)
+    if not path.is_file():
+        return None
+    now_ts = time.time() if now is None else float(now)
+    cutoff = now_ts - float(window_hours) * 3600.0
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(
+            f"file:{path}?mode=ro", uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        s_cols = _table_columns(conn, "sessions")
+        if not {"id", "source"}.issubset(s_cols):
+            return None
+        ts_candidates = [
+            c for c in ("last_activity_at", "ended_at", "started_at")
+            if c in s_cols
+        ]
+        if not ts_candidates:
+            return None
+        ts_expr = (
+            f"COALESCE({', '.join(ts_candidates)})"
+            if len(ts_candidates) > 1 else ts_candidates[0]
+        )
+        hidden_clause = " AND COALESCE(hidden, 0) = 0" \
+            if "hidden" in s_cols else ""
+        chat_col = "chat_id" if "chat_id" in s_cols else "'' AS chat_id"
+        row = conn.execute(
+            f"SELECT id, source, {chat_col}, {ts_expr} AS activity_ts"
+            " FROM sessions"
+            " WHERE lower(COALESCE(source, '')) != 'cron'"
+            "   AND id NOT LIKE 'cron_%'"
+            f"{hidden_clause}"
+            " ORDER BY activity_ts DESC"
+            " LIMIT 5",
+        ).fetchall()
+        for r in row:
+            act_ts = _parse_ts(r["activity_ts"])
+            if act_ts is None or act_ts < cutoff or act_ts > now_ts + 300.0:
+                continue
+            out: dict[str, Any] = {
+                "session_id": str(r["id"]),
+                "source": str(r["source"] or ""),
+                "last_activity_ts": act_ts,
+            }
+            chat_id = str(r["chat_id"] or "").strip()
+            if chat_id:
+                out["chat_id"] = chat_id
+            return out
+        return None
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
