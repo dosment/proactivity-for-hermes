@@ -153,6 +153,46 @@ class SlackTargetAndBlocksTests(unittest.TestCase):
         # Explicit opt-out disables buttons even on Slack channel routes.
         self.assertIsNone(parse_slack_target(
             "channel", "slack:C12345", {"buttons_enabled": False}))
+        # Home route enables buttons when home platform is Slack, not otherwise.
+        self.assertEqual(
+            parse_slack_target("home", "", home_platform="slack",
+                               home_channel="C_HOME_YAML"),
+            ("C_HOME_YAML", ""))
+        self.assertIsNone(
+            parse_slack_target("home", "", home_platform="telegram",
+                               home_channel="C_HOME_YAML"))
+        self.assertIsNone(
+            parse_slack_target("home", "", home_platform=None,
+                               home_channel=None))
+
+    def test_bridge_resolves_slack_home_channel_from_hermes_config_yaml(self):
+        from unittest import mock
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            hermes_home = Path(tmp) / "profile"
+            data_dir = hermes_home / "plugin-data" / "proactivity"
+            data_dir.mkdir(parents=True)
+            (hermes_home / "config.yaml").write_text(
+                "platforms:\n"
+                "  slack:\n"
+                "    enabled: true\n"
+                "    home_channel:\n"
+                "      platform: slack\n"
+                "      chat_id: C_YAML_HOME\n",
+                encoding="utf-8",
+            )
+            ctx = _FakeGatewayCtx(data_dir)
+            cfg = Config.load(data_dir, ctx=ctx)
+            self.assertEqual(cfg.delivery_route, "home")
+            rt = PluginRuntime(ctx=ctx, config=cfg)
+            try:
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(
+                        rt.slack_buttons.resolve_target(),
+                        ("C_YAML_HOME", ""),
+                    )
+            finally:
+                rt.close()
 
     def test_build_decision_blocks_and_action_regex(self):
         blocks = build_decision_blocks("Want me to send the renewal note?", 7)

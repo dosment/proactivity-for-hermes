@@ -59,14 +59,17 @@ SLACK_SECTION_LIMIT = 2900
 
 def parse_slack_target(delivery_route: str, delivery_channel: str,
                        slack_cfg: Optional[dict[str, Any]] = None,
-                       *, home_channel: Optional[str] = None
+                       *, home_channel: Optional[str] = None,
+                       home_platform: Optional[str] = None
                        ) -> Optional[tuple[str, str]]:
     """Return `(channel_id, thread_ts)` when delivery targets a single
     Slack channel suitable for Block Kit button delivery, else None.
 
-    Accepts `slack:<channel_id>`, `slack:<channel_id>:<thread_ts>`, or
-    bare `slack` (resolved against `SLACK_HOME_CHANNEL` / `home_channel`,
-    matching Hermes's Slack home-channel cron target).
+    Accepts `delivery_route="channel"` with `slack:<channel_id>`,
+    `slack:<channel_id>:<thread_ts>`, or bare `slack` (resolved against
+    `SLACK_HOME_CHANNEL` / `home_channel`, matching Hermes's Slack
+    home-channel cron target), as well as `delivery_route="home"` when
+    the install's resolved home platform is Slack.
 
     Returns None for non-Slack routes (`chat`, `telegram`, `discord`,
     `inbox`, etc.), `both` routes (where returning `[SILENT]` would drop
@@ -75,10 +78,19 @@ def parse_slack_target(delivery_route: str, delivery_channel: str,
     cfg = slack_cfg if isinstance(slack_cfg, dict) else {}
     if cfg.get("buttons_enabled") is False:
         return None
-    if delivery_route != "channel":
+    if delivery_route not in ("channel", "home"):
         return None
     raw = str(delivery_channel or "").strip()
-    if not raw:
+    if delivery_route == "home" and not raw:
+        if home_platform is not None:
+            if str(home_platform).strip().lower() != "slack":
+                return None
+            raw = "slack"
+        elif home_channel or os.environ.get("SLACK_HOME_CHANNEL"):
+            raw = "slack"
+        else:
+            return None
+    elif not raw:
         raw = str(cfg.get("button_channel") or "").strip()
         if raw and not raw.lower().startswith("slack:"):
             raw = f"slack:{raw}"
@@ -235,11 +247,27 @@ class SlackButtonBridge:
     # -- availability & target helpers ---------------------------------------
 
     def resolve_target(self) -> Optional[tuple[str, str]]:
+        from .config import (resolve_home_channel_chat_id,
+                             resolve_home_channel_platform)
         slack_cfg = (self.runtime.config.adapters or {}).get("slack")
+        route = self.runtime.config.delivery_route
+        channel = self.runtime.config.delivery_channel
+        home_platform: Optional[str] = None
+        home_channel: Optional[str] = None
+        if route == "home" and not str(channel or "").strip():
+            home_platform, resolved_cid = resolve_home_channel_platform(
+                self.runtime.config, ctx=self.runtime.ctx)
+            if home_platform == "slack":
+                home_channel = resolved_cid
+        elif str(channel or "").strip().lower() == "slack":
+            home_channel = resolve_home_channel_chat_id(
+                "slack", self.runtime.config, ctx=self.runtime.ctx) or None
         return parse_slack_target(
-            self.runtime.config.delivery_route,
-            self.runtime.config.delivery_channel,
+            route,
+            channel,
             slack_cfg=slack_cfg,
+            home_channel=home_channel,
+            home_platform=home_platform,
         )
 
     def is_transport_fresh(self, now: Optional[float] = None) -> bool:

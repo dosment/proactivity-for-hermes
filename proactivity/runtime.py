@@ -17,7 +17,8 @@ from typing import Optional
 
 from .adapters import build_adapters
 from .adapters.tasks_local import parse_due_timestamp
-from .config import Config, resolve_hermes_home
+from .config import (Config, resolve_hermes_home,
+                     resolve_home_channel_platform)
 from .delivery import DeliveryRouter, hermes_transport
 from .gates import (check_pending_evidence, normalize_category,
                     normalize_topic)
@@ -351,9 +352,22 @@ class PluginRuntime:
             else:
                 urgent_coverage[name] = "scheduled_only"
 
+        resolved_delivery_target = None
+        if self.config.delivery_route == "channel" and self.config.delivery_channel:
+            resolved_delivery_target = self.config.delivery_channel
+        elif self.config.delivery_route == "both" and self.config.delivery_channel:
+            resolved_delivery_target = f"origin,{self.config.delivery_channel}"
+        elif self.config.delivery_route == "home":
+            if self.config.delivery_channel:
+                resolved_delivery_target = self.config.delivery_channel
+            else:
+                resolved_delivery_target, _ = resolve_home_channel_platform(
+                    self.config, ctx=self.ctx)
+
         payload = {
             "data_dir": str(self.config.data_dir),
             "delivery_route": self.config.delivery_route,
+            "delivery_target": resolved_delivery_target or "origin",
             "dry_run": self.config.dry_run,
             "config_error": self.config.config_error,
             "paused_until": self.preferences.paused_until,
