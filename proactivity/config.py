@@ -30,7 +30,16 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
-_ROUTES = ("chat", "channel", "both")
+_ROUTES = ("home", "chat", "channel", "both")
+
+# Home-channel platform resolution order, matching Hermes's
+# cron.scheduler_delivery._HOME_TARGET_PRIORITY.
+HOME_CHANNEL_PLATFORMS = (
+    "matrix", "telegram", "discord", "slack", "signal", "mattermost",
+    "sms", "email", "dingtalk", "feishu", "wecom", "weixin",
+    "bluebubbles", "qqbot", "whatsapp", "whatsapp_cloud",
+)
+_LEGACY_HOME_ENV_VARS = {"QQBOT_HOME_CHANNEL": "QQ_HOME_CHANNEL"}
 
 
 def default_data_dir(ctx=None) -> Path:
@@ -74,6 +83,170 @@ def resolve_hermes_home(ctx=None,
     return None
 
 
+def _parse_yaml_home_channels_fallback(text: str) -> dict[str, str]:
+    """Minimal stdlib parser for `platforms.<name>.home_channel.chat_id`
+    when PyYAML is unavailable."""
+    found: dict[str, str] = {}
+    in_platforms = False
+    plat_indent: Optional[int] = None
+    cur_plat: Optional[str] = None
+    in_home = False
+    home_indent: Optional[int] = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            in_platforms = stripped == "platforms:"
+            plat_indent = None
+            cur_plat = None
+            in_home = False
+            home_indent = None
+            continue
+        if not in_platforms:
+            continue
+        if plat_indent is None or indent <= plat_indent:
+            if ":" in stripped:
+                key, _, val = stripped.partition(":")
+                if not val.strip():
+                    plat_indent = indent
+                    cur_plat = key.strip().strip("'\"").lower()
+                    in_home = False
+                    home_indent = None
+                    continue
+        if cur_plat is None:
+            continue
+        if in_home and home_indent is not None and indent <= home_indent:
+            in_home = False
+            home_indent = None
+        if not in_home:
+            if stripped.startswith("home_channel:"):
+                _, _, val = stripped.partition(":")
+                val = val.strip().strip("'\"")
+                if val and val.lower() not in ("null", "none", "~"):
+                    found[cur_plat] = val
+                else:
+                    in_home = True
+                    home_indent = indent
+        else:
+            if stripped.startswith("chat_id:"):
+                _, _, val = stripped.partition(":")
+                val = val.split("#", 1)[0].strip().strip("'\"")
+                if val and val.lower() not in ("null", "none", "~"):
+                    found[cur_plat] = val
+    return found
+
+
+def _read_hermes_config_home_channels(hermes_home: Optional[Path]
+                                      ) -> dict[str, str]:
+    """Read `platforms.<name>.home_channel.chat_id` from `<HERMES_HOME>/config.yaml`."""
+    if hermes_home is None:
+        return {}
+    cfg_path = Path(hermes_home) / "config.yaml"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        text = cfg_path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        import yaml  # type: ignore
+        data = yaml.safe_load(text)
+    except Exception:
+        return _parse_yaml_home_channels_fallback(text)
+    if not isinstance(data, dict):
+        return {}
+    platforms = data.get("platforms")
+    if not isinstance(platforms, dict):
+        return {}
+    found: dict[str, str] = {}
+    for plat_name, plat_cfg in platforms.items():
+        if not isinstance(plat_cfg, dict):
+            continue
+        home = plat_cfg.get("home_channel")
+        chat_id = ""
+        if isinstance(home, dict):
+            raw_cid = home.get("chat_id")
+            if raw_cid is not None:
+                chat_id = str(raw_cid).strip()
+        elif isinstance(home, str):
+            chat_id = home.strip()
+        if chat_id:
+            found[str(plat_name).strip().lower()] = chat_id
+    return found
+
+
+def _env_home_channel(platform: str,
+                      env: Optional[dict[str, str]] = None) -> str:
+    """Return `<PLATFORM>_HOME_CHANNEL` from `env`, Hermes secret scope, or
+    `os.environ` (checking legacy aliases such as `QQ_HOME_CHANNEL`)."""
+    primary = f"{platform.strip().upper()}_HOME_CHANNEL"
+    keys = [primary]
+    legacy = _LEGACY_HOME_ENV_VARS.get(primary)
+    if legacy:
+        keys.append(legacy)
+    if env is not None:
+        for key in keys:
+            val = str(env.get(key) or "").strip()
+            if val:
+                return val
+        return ""
+    get_secret = None
+    try:
+        from agent.secret_scope import get_secret as _get_secret  # type: ignore
+        get_secret = _get_secret
+    except Exception:
+        get_secret = None
+    for key in keys:
+        raw = (get_secret(key, "") if get_secret is not None
+               else os.environ.get(key, ""))
+        val = str(raw or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def resolve_home_channel_chat_id(platform: str,
+                                 config: Optional["Config"] = None,
+                                 ctx=None,
+                                 env: Optional[dict[str, str]] = None) -> str:
+    """Resolve the configured home-channel chat ID for one Hermes platform."""
+    plat = str(platform or "").strip().lower()
+    if not plat:
+        return ""
+    from_env = _env_home_channel(plat, env=env)
+    if from_env:
+        return from_env
+    hermes_home = resolve_hermes_home(ctx, config)
+    return _read_hermes_config_home_channels(hermes_home).get(plat, "")
+
+
+def resolve_home_channel_platform(config: Optional["Config"] = None,
+                                  ctx=None,
+                                  env: Optional[dict[str, str]] = None
+                                  ) -> tuple[Optional[str], Optional[str]]:
+    """Return `(platform, chat_id)` for the install's primary Hermes home
+    channel, or `(None, None)` when no gateway home channel is configured.
+
+    Follows Hermes's own platform priority (`HOME_CHANNEL_PLATFORMS`, then
+    any additional platforms configured in `<HERMES_HOME>/config.yaml`).
+    Only reads `config.yaml` when `resolve_hermes_home(ctx, config)` finds
+    a real Hermes profile directory, so isolated unit tests never pick up
+    the host's `~/.hermes/config.yaml`.
+    """
+    hermes_home = resolve_hermes_home(ctx, config)
+    from_yaml = _read_hermes_config_home_channels(hermes_home)
+    ordered = list(HOME_CHANNEL_PLATFORMS) + sorted(
+        p for p in from_yaml if p not in HOME_CHANNEL_PLATFORMS
+    )
+    for plat in ordered:
+        chat_id = _env_home_channel(plat, env=env) or from_yaml.get(plat, "")
+        if chat_id:
+            return plat, chat_id
+    return None, None
+
+
 @dataclass
 class Config:
     data_dir: Path = field(default_factory=default_data_dir)
@@ -89,9 +262,11 @@ class Config:
     look_days: dict = field(default_factory=dict)
     # Minutes after a session ends before its look-back becomes due.
     idle_delay_minutes: int = 30
-    # Delivery route: "chat", "channel", or "both".
-    delivery_route: str = "chat"
-    # Gateway channel name used when the route includes "channel".
+    # Delivery route: "home" (default — auto-targets the install's
+    # configured Hermes home channel), "chat", "channel", or "both".
+    delivery_route: str = "home"
+    # Gateway channel name used when the route is "channel" or "both"
+    # (or optional platform override when the route is "home").
     delivery_channel: str = ""
     # Dry run: looks produce a full report but deliver nothing and
     # change no state.
@@ -206,7 +381,7 @@ class Config:
             else:
                 errors.append(
                     f"delivery_route must be one of {_ROUTES}, got "
-                    f"{route!r}; keeping 'chat'")
+                    f"{route!r}; keeping 'home'")
         if "delivery_channel" in raw:
             self.delivery_channel = str(raw["delivery_channel"])
         if "dry_run" in raw:

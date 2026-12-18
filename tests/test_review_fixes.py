@@ -1054,7 +1054,7 @@ class ConfigValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "config.json").write_text("{not json")
             cfg = Config.load(Path(tmp))
-            self.assertEqual(cfg.delivery_route, "chat")
+            self.assertEqual(cfg.delivery_route, "home")
             self.assertIsNotNone(cfg.config_error)
 
     def test_bad_look_time_falls_back_per_window(self):

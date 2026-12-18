@@ -51,7 +51,8 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from .config import Config, cron_days, cron_expression
+from .config import (Config, cron_days, cron_expression,
+                     resolve_home_channel_platform)
 
 SKILL_NAME = "proactivity:proactivity"
 LOOKBACK_MONITOR_SCRIPT = "proactivity-lookback-monitor.py"
@@ -638,18 +639,31 @@ def ensure_urgent_monitor_script(
 
 def desired_jobs(config: Config,
                  monitor_script: Optional[str] = None,
-                 urgent_monitor_script: Optional[str] = None) -> list[dict]:
+                 urgent_monitor_script: Optional[str] = None,
+                 *,
+                 home_target: Optional[str] = None) -> list[dict]:
     """The cron jobs this plugin wants to exist, as plain dicts."""
     # Hermes delivers a cron job's final response to its deliver
-    # target, and targets combine with commas (issue #8): the channel
-    # route names the channel, both is origin plus the channel, and
-    # chat leaves the job default (Hermes' home-channel fallback when
-    # no origin conversation exists).
+    # target, and targets combine with commas (issue #8):
+    # - "home" (default): targets the install's configured Hermes home
+    #   channel via its bare platform name (e.g. "slack", "telegram"),
+    #   so jobs created during hook_session_start never pin to a random
+    #   chat's `origin` while preserving `attach_to_session` continuity.
+    #   Falls back to None (Hermes default) when no gateway home channel
+    #   is configured (e.g. CLI/Desktop-only installs).
+    # - "channel": explicit Hermes deliver target in delivery_channel.
+    # - "both": `origin,<delivery_channel>`.
+    # - "chat": omits deliver so Hermes uses the origin/chat default.
     deliver = None
     if config.delivery_route == "channel" and config.delivery_channel:
         deliver = config.delivery_channel
     elif config.delivery_route == "both" and config.delivery_channel:
         deliver = f"origin,{config.delivery_channel}"
+    elif config.delivery_route == "home":
+        if config.delivery_channel:
+            deliver = config.delivery_channel
+        elif home_target:
+            deliver = home_target
     tz = str(config.timezone or "").strip() or None
     jobs = []
     for window, hhmm in config.look_times.items():
@@ -982,10 +996,14 @@ def register_triggers(ctx, config: Config, state, *,
                 config, scripts_dir)
         except Exception as exc:
             state.log("warning", "urgent_monitor_script_failed", str(exc))
+    home_target = None
+    if config.delivery_route == "home" and not config.delivery_channel:
+        home_target, _ = resolve_home_channel_platform(config, ctx=ctx)
     jobs = desired_jobs(
         config,
         monitor_script=monitor_script,
         urgent_monitor_script=urgent_monitor_script,
+        home_target=home_target,
     )
     backend: CronBackend = DispatchCronBackend(ctx)
     try:

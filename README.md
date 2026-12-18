@@ -195,7 +195,7 @@ directory to override defaults:
   "timezone": "",
   "urgent": {"enabled": false, "interval_minutes": 15, "override_quiet_hours": false},
   "idle_delay_minutes": 30,
-  "delivery_route": "chat",
+  "delivery_route": "home",
   "delivery_channel": "",
   "dry_run": false,
   "adapters": {
@@ -228,20 +228,28 @@ directory to override defaults:
 }
 ```
 
-- `delivery_route`: `chat` (the cron job's default target: Hermes'
-  home-channel fallback when the job has no origin chat, local output
-  files on CLI), `channel` (any Hermes deliver target in
-  `delivery_channel`, for example `slack:<dm_or_channel_id>`, `telegram`,
-  `discord:#channel`, or `inbox` for Hermes Desktop's Inbox), or `both`
-  (the job's deliver target is `origin,<channel>`; Hermes accepts
-  comma-combined targets). Delivery routing applies to scheduled looks
-  and the urgent lane; the background look-back sweep always runs
-  silently (`deliver: "local"`). In a live conversation the plugin
-  delivers to the chat itself, since `ctx.post_message` cannot target a
-  channel.
+- `delivery_route`: `home` (default — auto-detects the install's
+  configured Hermes home channel from `<HERMES_HOME>/config.yaml` or
+  `<PLATFORM>_HOME_CHANNEL` env vars and targets that platform's home
+  channel, e.g. `slack` or `telegram`, so reminders land in your home
+  channel with reply continuity instead of pinning to whichever chat
+  happened to start first; falls back to Hermes's default on
+  CLI/Desktop-only installs; set `delivery_channel` to a bare platform
+  name if you have multiple home channels and want to pick one),
+  `channel` (any explicit Hermes deliver target in `delivery_channel`,
+  for example `slack:<dm_or_channel_id>`, `telegram`, `discord:#channel`,
+  or `inbox` for Hermes Desktop's Inbox), `chat` (Hermes' `origin`
+  target — replies back to the originating chat), or `both` (the job's
+  deliver target is `origin,<channel>`; Hermes accepts comma-combined
+  targets). Delivery routing applies to scheduled looks and the urgent
+  lane; the background look-back sweep always runs silently
+  (`deliver: "local"`). In a live conversation the plugin delivers to
+  the chat itself, since `ctx.post_message` cannot target a channel.
 - **Clickable Slack approval buttons:** When `delivery_route` is
-  `"channel"` targeting Slack (`slack:<channel_id>` or bare `slack` with
-  `SLACK_HOME_CHANNEL`) and the Hermes Slack gateway is connected,
+  `"home"` (with Slack as the home channel) or `"channel"` targeting
+  Slack (`slack:<channel_id>` or bare `slack` with `SLACK_HOME_CHANNEL`
+  or a Slack home channel in `<HERMES_HOME>/config.yaml`) and the Hermes
+  Slack gateway is connected,
   single-action parked decisions automatically attach **Approve**,
   **Decline**, and **Later** Block Kit buttons (other platforms and
   offline gateways fall back to plain text). Button clicks honor
