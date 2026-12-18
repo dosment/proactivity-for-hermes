@@ -574,6 +574,50 @@ class Issue86JudgmentAndUndatedNudgeCapTests(unittest.TestCase):
         finally:
             fx.cleanup()
 
+    def test_undated_zero_max_nudges_expires_silently_at_ttl(self):
+        fx = EngineFixture()
+        try:
+            fx.engine.undated_max_nudges = 0
+            pid = fx.state.add_pending(
+                category="send_message",
+                summary="Check in with vendor?",
+                action={"category": "send_message",
+                        "description": "Check in"},
+                evidence=[],
+            )
+            now = time.time()
+            fx.state._conn.execute(
+                "UPDATE pending_actions SET created_ts = ?, surfaced_ts = ?"
+                " WHERE id = ?",
+                (now - PENDING_REMIND_AFTER - 3600,
+                 now - PENDING_REMIND_AFTER - 3600, pid),
+            )
+            fx.state._conn.commit()
+            r1 = fx.engine.run_look("morning")
+            self.assertEqual(r1.reminded, [])
+            self.assertEqual(r1.expired, [])
+
+            fx.state._conn.execute(
+                "UPDATE pending_actions SET created_ts = ?, surfaced_ts = ?"
+                " WHERE id = ?",
+                (now - PENDING_TTL - 3600,
+                 now - PENDING_TTL - 3600, pid),
+            )
+            fx.state._conn.commit()
+            r2 = fx.engine.run_look("afternoon")
+            self.assertEqual(r2.expired, [pid])
+            self.assertFalse(r2.should_deliver)
+        finally:
+            fx.cleanup()
+
+    def test_cron_prompts_include_early_exit_and_slack_buttons(self):
+        from proactivity.triggers import LOOK_PROMPT, URGENT_PROMPT
+        for prompt in (LOOK_PROMPT, URGENT_PROMPT):
+            self.assertIn("paused: true", prompt)
+            self.assertIn("quiet_hours: true", prompt)
+            self.assertIn("slack_buttons_ready", prompt)
+            self.assertIn("proactivity_deliver_slack_buttons", prompt)
+
 
 class Issue87RecentLiveContextTests(unittest.TestCase):
     def _make_hermes_state_db(self, path: Path, now: float) -> Path:

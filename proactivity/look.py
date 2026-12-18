@@ -564,7 +564,7 @@ class LookEngine:
         ])
         blocked = self.preferences.blocked_by(text) is not None
         if age >= PENDING_TTL:
-            if blocked:
+            if blocked or self.undated_max_nudges <= 0:
                 expiries.append({"entry": entry, "reason": "ttl",
                                  "silent": True})
                 return

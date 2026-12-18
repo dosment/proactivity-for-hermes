@@ -30,7 +30,7 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
-_ROUTES = ("home", "chat", "channel", "both")
+_ROUTES = ("home", "chat", "channel", "both", "active_chat")
 
 # Home-channel platform resolution order, matching Hermes's
 # cron.scheduler_delivery._HOME_TARGET_PRIORITY.
@@ -263,7 +263,9 @@ class Config:
     # Minutes after a session ends before its look-back becomes due.
     idle_delay_minutes: int = 30
     # Delivery route: "home" (default — auto-targets the install's
-    # configured Hermes home channel), "chat", "channel", or "both".
+    # configured Hermes home channel), "active_chat" (injects into the
+    # most recent live chat when gateway injection is enabled, falling
+    # back to "home"), "chat", "channel", or "both".
     delivery_route: str = "home"
     # Gateway channel name used when the route is "channel" or "both"
     # (or optional platform override when the route is "home").

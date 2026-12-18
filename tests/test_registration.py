@@ -82,6 +82,7 @@ class RegistrationTests(unittest.TestCase):
                 "proactivity_collect_brief",
                 "proactivity_submit_candidates",
                 "proactivity_finalize_report",
+                "proactivity_deliver_active_chat",
                 "proactivity_deliver_slack_buttons",
                 "proactivity_list_pending",
                 "proactivity_resolve_pending",

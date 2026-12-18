@@ -108,6 +108,16 @@ def register(ctx):
             {"report_id": {"type": "string"}},
             ["report_id"], wrap(runtime.tool_finalize_report)),
         _tool(
+            "proactivity_deliver_active_chat",
+            "Inject a composed outreach message into the most recent active "
+            "live chat when delivery_route is 'active_chat' and "
+            "active_chat_ready is true. Respond [SILENT] when injected=true; "
+            "fall back to plain-text final_response (home channel) otherwise.",
+            {"report_id": {"type": "string"},
+             "message": {"type": "string"}},
+            ["report_id", "message"],
+            wrap(runtime.tool_deliver_active_chat)),
+        _tool(
             "proactivity_deliver_slack_buttons",
             "Queue a composed single-decision outreach message for Slack "
             "delivery with clickable Approve / Decline / Later Block Kit "

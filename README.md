@@ -140,9 +140,10 @@ each look (what matters, what to prepare, what to leave alone).
   is re-surfaced as a gentle check-in, at most once per 48 hours
   (reminders count toward the `low` volume cap). An undated parked
   decision (with or without evidence) resurfaces after 24 hours and
-  then at most weekly, and never expires unreminded (at 21 days it
-  expires only after a reminder plus a 48-hour grace period; topics
-  later added to the never list expire silently at 21 days). You can
+  then at most weekly up to `undated_max_nudges` (default 2) nudges,
+  after which it rests quietly until expiry (at 21 days it expires only
+  after a reminder plus a 48-hour grace period; topics later added to
+  the never list expire silently at 21 days). You can
   also set or clear a reminder deadline on any pending decision
   conversationally or via `/proactivity deadline <id> <YYYY-MM-DD|off>`.
   A decision also expires when its item is gone, completed, or changed
@@ -238,7 +239,11 @@ directory to override defaults:
   name if you have multiple home channels and want to pick one),
   `channel` (any explicit Hermes deliver target in `delivery_channel`,
   for example `slack:<dm_or_channel_id>`, `telegram`, `discord:#channel`,
-  or `inbox` for Hermes Desktop's Inbox), `chat` (Hermes' `origin`
+  or `inbox` for Hermes Desktop's Inbox), `active_chat` (injects into
+  the most recent active live chat when
+  `plugins.entries.proactivity.allow_gateway_injection: true` is set,
+  falling back cleanly to `home` when no recent chat is active or
+  injection is unavailable), `chat` (Hermes' `origin`
   target — replies back to the originating chat), or `both` (the job's
   deliver target is `origin,<channel>`; Hermes accepts comma-combined
   targets). Delivery routing applies to scheduled looks and the urgent
@@ -286,6 +291,12 @@ directory to override defaults:
 - `held_max_attempts`: how many looks re-verify a held candidate
   before it expires (default 3). Looks where the candidate's source
   is known to be down do not count, up to a 14-day age cap.
+- `undated_max_nudges`: how many times an unanswered undated parked
+  decision is re-surfaced before resting quietly until the 21-day TTL
+  (default 2).
+- `recent_chat_hours`: hours of recent live-chat history checked by
+  scheduled and urgent looks so they skip items you just handled in a
+  live session (default `3.0`; set to `0` to disable).
 - Secrets are never written to the config file. Adapters read them
   from the environment variable named by `password_env` or `token_env`.
 - The local tasks adapter is always on and needs no config. Tasks
@@ -437,14 +448,16 @@ Standard library only. Run the tests from the repo root:
 python3 -m unittest discover -s tests -t .
 ```
 
-323 tests, all passing. The suite covers dedupe and watermark
+371 tests, all passing. The suite covers dedupe and watermark
 advance, both gates, pending action resume and atomic claims, all five
 native adapters (tasks, CalDAV, IMAP, Slack, HubSpot) plus MCP/tool
 connectors, look-ahead, urgent monitoring, volume dial and quiet hours,
 prepared-work artifacts and previews, `save_memory`, delivery routing
 and retry, a registration smoke test against a fake Hermes context, and
 regression suites (`tests/test_review_fixes.py`, `tests/test_v2_features.py`,
-`tests/test_connectors.py`, `tests/test_issue_50.py`) including threaded
+`tests/test_connectors.py`, `tests/test_issue_50.py`,
+`tests/test_muse_parity_wave.py`, `tests/test_slack_buttons.py`,
+`tests/test_slack_all_channels.py`) including threaded
 state access, `HERMES_HOME` isolation, and Hermes-style package import
 loading.
 

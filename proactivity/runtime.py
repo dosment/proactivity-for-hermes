@@ -22,6 +22,7 @@ from .config import (Config, resolve_hermes_home,
 from .delivery import DeliveryRouter, hermes_transport
 from .gates import (check_pending_evidence, normalize_category,
                     normalize_topic)
+from .live_context import find_most_recent_live_session
 from .look import TUNE_COOLDOWN_SECONDS
 from .look import LookEngine
 from .preferences import PreferencesFile
@@ -357,7 +358,7 @@ class PluginRuntime:
             resolved_delivery_target = self.config.delivery_channel
         elif self.config.delivery_route == "both" and self.config.delivery_channel:
             resolved_delivery_target = f"origin,{self.config.delivery_channel}"
-        elif self.config.delivery_route == "home":
+        elif self.config.delivery_route in ("home", "active_chat"):
             if self.config.delivery_channel:
                 resolved_delivery_target = self.config.delivery_channel
             else:
@@ -543,8 +544,26 @@ class PluginRuntime:
                     "for each id. Only then is the action actually done.")
         elif delivery_mode == "final_response":
             if payload.get("should_deliver"):
-                btn_pid = self.slack_buttons.eligible_pending_id(payload)
-                if btn_pid is not None and not self.config.dry_run:
+                active_target = self._active_chat_ready_target(payload)
+                btn_pid = (
+                    None if active_target is not None
+                    else self.slack_buttons.eligible_pending_id(payload)
+                )
+                if active_target is not None:
+                    payload["active_chat_ready"] = True
+                    payload["active_chat_session_id"] = active_target["session_id"]
+                    payload["instruction"] = (
+                        "Compose a short, natural message directly to the "
+                        "user in your own voice covering ONLY outreach_items "
+                        "(no headings, bullets/numbers, IDs, or slash "
+                        "commands), then pass it to "
+                        "proactivity_deliver_active_chat(report_id="
+                        f"\"{report.report_id}\", message=...) to inject it "
+                        "into the most recent active chat. If it returns "
+                        "injected=true, respond [SILENT] verbatim so cron "
+                        "does not double-post; otherwise send the message "
+                        "as your final response (home-channel fallback).")
+                elif btn_pid is not None and not self.config.dry_run:
                     payload["slack_buttons_ready"] = True
                     payload["slack_decision_id"] = btn_pid
                     payload["instruction"] = (
@@ -580,6 +599,18 @@ class PluginRuntime:
             payload = self.engine.finalize_report(report_id)
         except ValueError as exc:
             return _json({"error": str(exc)})
+        active_target = self._active_chat_ready_target(payload)
+        if active_target is not None:
+            payload["active_chat_ready"] = True
+            payload["active_chat_session_id"] = active_target["session_id"]
+            payload["instruction"] = (
+                "Compose a short, natural message covering ONLY "
+                "outreach_items, then call proactivity_deliver_active_chat("
+                f"report_id=\"{report_id}\", message=...) to inject it into "
+                "the most recent active chat. If injected=true, respond "
+                "[SILENT] verbatim; otherwise send the message as your "
+                "final response (home-channel fallback).")
+            return _json(payload)
         btn_pid = self.slack_buttons.eligible_pending_id(payload)
         if btn_pid is not None and not self.config.dry_run:
             payload["slack_buttons_ready"] = True
@@ -591,6 +622,117 @@ class PluginRuntime:
                 "clickable Slack buttons. If queued=true, respond [SILENT] "
                 "verbatim; otherwise send the message as your final response.")
         return _json(payload)
+
+    def _find_active_chat_target(self) -> Optional[dict]:
+        """Find the most recent non-cron live session for active_chat delivery."""
+        window = max(0.0, float(self.config.recent_chat_hours))
+        if window <= 0:
+            return None
+        target = find_most_recent_live_session(
+            self.engine.hermes_state_db, window_hours=window)
+        if target is not None:
+            return target
+        # Fallback to the latest session recorded by hook_session_end.
+        cutoff = time.time() - window * 3600.0
+        try:
+            row = self.state._conn.execute(
+                "SELECT session_id, ended_ts, context_json FROM lookbacks "
+                "WHERE ended_ts >= ? "
+                "ORDER BY ended_ts DESC LIMIT 1",
+                (cutoff,),
+            ).fetchone()
+        except Exception:
+            return None
+        if not row:
+            return None
+        sid = str(row[0] or "").strip()
+        if not sid or sid.startswith("cron_"):
+            return None
+        out = {"session_id": sid, "last_activity_ts": float(row[1])}
+        try:
+            ctx_data = json.loads(row[2] or "{}")
+            if isinstance(ctx_data, dict):
+                if ctx_data.get("platform"):
+                    out["source"] = str(ctx_data["platform"])
+                if ctx_data.get("chat_id"):
+                    out["chat_id"] = str(ctx_data["chat_id"])
+        except (TypeError, ValueError):
+            pass
+        return out
+
+    def _active_chat_ready_target(self, payload: dict) -> Optional[dict]:
+        if self.config.delivery_route != "active_chat" or self.config.dry_run:
+            return None
+        if not payload.get("should_deliver"):
+            return None
+        inject_fn = getattr(self.ctx, "inject_message", None) \
+            if self.ctx is not None else None
+        if not callable(inject_fn):
+            return None
+        return self._find_active_chat_target()
+
+    def tool_deliver_active_chat(self, params: dict) -> str:
+        """Inject a composed outreach message into the most recent active chat.
+
+        Returns injected=true when Hermes accepts the injection so the cron
+        session responds [SILENT] and avoids double-posting; otherwise returns
+        injected=false so the cron session falls back to its normal delivery
+        target (the home channel).
+        """
+        report_id = str(params.get("report_id") or "").strip()
+        message = str(params.get("message") or "").strip()
+        if not report_id or not message:
+            return _json({
+                "injected": False,
+                "reason": "report_id and message are required",
+            })
+        if self.config.delivery_route != "active_chat" or self.config.dry_run:
+            return _json({
+                "injected": False,
+                "reason": "active_chat delivery is not enabled",
+            })
+        inject_fn = getattr(self.ctx, "inject_message", None) \
+            if self.ctx is not None else None
+        if not callable(inject_fn):
+            return _json({
+                "injected": False,
+                "reason": "inject_message is not available",
+            })
+        target = self._find_active_chat_target()
+        if target is None:
+            return _json({
+                "injected": False,
+                "reason": "no recent active chat found",
+            })
+        sid = target["session_id"]
+        framed = (
+            "[proactivity check-in ready to share in this chat — relay "
+            "naturally without repeating headers or IDs]\n"
+            f"{message}"
+        )
+        try:
+            accepted = bool(inject_fn(framed, role="user", session_key=sid))
+        except TypeError:
+            try:
+                accepted = bool(inject_fn(framed, session_key=sid))
+            except Exception as exc:
+                self.state.log("warning", "active_chat_inject_failed",
+                               f"report={report_id} session={sid}: {exc}")
+                return _json({"injected": False, "reason": str(exc)})
+        except Exception as exc:
+            self.state.log("warning", "active_chat_inject_failed",
+                           f"report={report_id} session={sid}: {exc}")
+            return _json({"injected": False, "reason": str(exc)})
+        if not accepted:
+            self.state.log("info", "active_chat_inject_refused",
+                           f"report={report_id} session={sid}")
+            return _json({
+                "injected": False,
+                "reason": "gateway injection refused or unavailable",
+            })
+        self.state.log("info", "active_chat_injected",
+                       f"report={report_id} session={sid}")
+        return _json({"injected": True, "session_id": sid})
 
     def tool_deliver_slack_buttons(self, params: dict) -> str:
         """Queue a composed single-decision outreach message into the
