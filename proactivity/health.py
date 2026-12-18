@@ -64,6 +64,8 @@ _AUTH_PATTERNS = [
     (r"not_authed", "not_authed"),
     (r"account_inactive", "account_inactive"),
     (r"missing_scope", "missing_scope"),
+    (r"not_allowed_token_type", "not_allowed_token_type"),
+    (r"ekm_access_denied", "ekm_access_denied"),
     (r"environment variable \S+ is not set", "credential_missing"),
     (r"\bis not set\b", "credential_missing"),
     (r"authenticationfailed|authentication failed|login failed"
@@ -81,6 +83,20 @@ _NETWORK_PATTERNS = [
     (r"connection (?:refused|reset|aborted)", "connection"),
     (r"urlopen error|network is unreachable|no route to host", "network"),
     (r"\b50[0234]\b", "http_5xx"),
+]
+_OTHER_PATTERNS = [
+    (r"\bchannel_not_found\b", "channel_not_found"),
+    (r"\bnot_in_channel\b", "not_in_channel"),
+    (r"\bis_archived\b", "is_archived"),
+    (r"\bthread_not_found\b", "thread_not_found"),
+    (r"\bmessage_not_found\b", "message_not_found"),
+    (r"\bmethod_not_supported_for_channel_type\b",
+     "method_not_supported_for_channel_type"),
+    (r"\brestricted_action\b", "restricted_action"),
+    (r"\buser_not_found\b", "user_not_found"),
+    (r"\binvalid_arguments\b|\bmissing_argument\b", "invalid_arguments"),
+    (r"\bservice_unavailable\b|\bfatal_error\b|\binternal_error\b",
+     "service_error"),
 ]
 
 
@@ -109,6 +125,9 @@ def classify_error(exc: BaseException) -> tuple[str, str]:
             return "network", "timeout"
         if isinstance(err, (ConnectionError, socket.gaierror)):
             return "network", "connection"
+    for pattern, code in _OTHER_PATTERNS:
+        if re.search(pattern, text):
+            return "other", code
     return "other", "unclassified"
 
 

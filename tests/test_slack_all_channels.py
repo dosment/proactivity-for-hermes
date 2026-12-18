@@ -14,10 +14,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from proactivity.adapters.base import SourceUnavailable
 from proactivity.adapters.slack_web import SlackAdapter
 from proactivity.config import Config
 from proactivity.runtime import PluginRuntime
 from proactivity.triggers import ensure_urgent_monitor_script
+from tests.fakes import EngineFixture
 
 
 class SlackAllChannelsAndUserTokenTests(unittest.TestCase):
@@ -308,6 +310,302 @@ class SlackAllChannelsAndUserTokenTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class SlackChannelIsolationTests(unittest.TestCase):
+    """Issue #94: per-channel & per-thread error isolation in SlackAdapter."""
+
+    def test_multi_channel_poll_isolates_not_found_and_skips_retries(self):
+        history_calls = []
+
+        def fake_request(method, params):
+            if method == "auth.test":
+                return {"ok": True, "user_id": "U_OWNER"}
+            if method == "conversations.list":
+                if params.get("types") == "im":
+                    return {"ok": True, "channels": [{"id": "D_GONE"}]}
+                return {
+                    "ok": True,
+                    "channels": [
+                        {"id": "C_BAD", "name": "gone", "is_member": True},
+                        {"id": "C_GOOD", "name": "eng", "is_member": True},
+                        {"id": "C_ARCH", "name": "old", "is_member": True},
+                    ],
+                }
+            if method == "conversations.history":
+                cid = params["channel"]
+                history_calls.append(cid)
+                if cid == "C_BAD":
+                    return {"ok": False, "error": "channel_not_found"}
+                if cid == "C_ARCH":
+                    return {"ok": False, "error": "not_in_channel"}
+                if cid == "D_GONE":
+                    return {"ok": False, "error": "channel_not_found"}
+                return {
+                    "ok": True,
+                    "messages": [
+                        {"ts": "2000.000100", "user": "U_PEER",
+                         "text": "ship is ready"},
+                    ],
+                }
+            if method == "users.info":
+                return {"ok": True, "user": {"name": "peer"}}
+            return {"ok": False, "error": f"unexpected_{method}"}
+
+        fx = EngineFixture(adapters={})
+        try:
+            adapter = SlackAdapter({
+                "all_channels": True,
+                "include_dms": True,
+                "include_threads": False,
+                "channel_discovery_ttl": 300.0,
+                "channel_skip_ttl": 3600.0,
+                "_request": fake_request,
+            }, state=fx.state)
+            fx.adapters["slack"] = adapter
+            fx.engine.adapters["slack"] = adapter
+            fx.state.set_watermark("slack", 1000.0)
+
+            brief = fx.engine.collect_brief("morning")
+            # Healthy channel item was returned; Slack health is OK.
+            self.assertEqual(len(brief["items"]), 1)
+            self.assertEqual(brief["items"][0]["payload"]["channel"], "C_GOOD")
+            row = fx.state.get_source_health("slack")
+            self.assertIsNotNone(row)
+            self.assertEqual(row["consecutive_failures"], 0)
+            self.assertIsNotNone(row["last_ok_ts"])
+
+            # Bad channels were dropped from discovered cache & logged once by ID.
+            self.assertEqual(adapter._discovered_channels, ["C_GOOD"])
+            skip_logs = [
+                e for e in fx.state.run_log()
+                if e["event"] == "slack_channel_skipped"
+            ]
+            self.assertEqual(len(skip_logs), 3)
+            self.assertTrue(all(e["level"] == "info" for e in skip_logs))
+            details = " | ".join(e["detail"] for e in skip_logs)
+            self.assertIn("C_BAD", details)
+            self.assertIn("channel_not_found", details)
+            self.assertIn("C_ARCH", details)
+            self.assertIn("not_in_channel", details)
+            self.assertIn("D_GONE", details)
+
+            # Second poll does not retry any skipped channel (even uncached DM).
+            history_calls.clear()
+            adapter.poll(1000.0)
+            self.assertEqual(history_calls, ["C_GOOD"])
+            self.assertEqual(
+                len([e for e in fx.state.run_log()
+                     if e["event"] == "slack_channel_skipped"]),
+                3,
+            )
+
+            # After skip TTL expires, a still-broken channel is re-suppressed
+            # without emitting duplicate run_log noise.
+            adapter._skipped_channels["D_GONE"] = time.time() - 10.0
+            history_calls.clear()
+            adapter.poll(1000.0)
+            self.assertEqual(history_calls, ["C_GOOD", "D_GONE"])
+            self.assertEqual(
+                len([e for e in fx.state.run_log()
+                     if e["event"] == "slack_channel_skipped"]),
+                3,
+            )
+        finally:
+            fx.cleanup()
+
+    def test_healthy_empty_channel_still_isolates_not_found(self):
+        def fake_request(method, params):
+            if method == "conversations.history":
+                if params["channel"] == "C_BAD":
+                    return {"ok": False, "error": "is_archived"}
+                return {"ok": True, "messages": []}
+            return {"ok": True}
+
+        adapter = SlackAdapter({
+            "channels": ["C_BAD", "C_QUIET"],
+            "include_threads": False,
+            "_request": fake_request,
+        })
+        items = adapter.poll(1000.0)
+        self.assertEqual(items, [])
+        self.assertIn("C_BAD", adapter._skipped_channels)
+
+    def test_all_channels_failing_still_fails_source_and_classifies_error(self):
+        def fake_request(method, params):
+            if method == "conversations.history":
+                return {"ok": False, "error": "channel_not_found"}
+            return {"ok": True}
+
+        fx = EngineFixture(adapters={})
+        try:
+            adapter = SlackAdapter({
+                "channels": ["C_TYPO"],
+                "include_threads": False,
+                "_request": fake_request,
+            }, state=fx.state)
+            fx.adapters["slack"] = adapter
+            fx.engine.adapters["slack"] = adapter
+            fx.state.set_watermark("slack", 1000.0)
+
+            fx.engine.collect_brief("morning")
+            row = fx.state.get_source_health("slack")
+            self.assertEqual(row["consecutive_failures"], 1)
+            self.assertEqual(row["last_error_class"], "other")
+            self.assertEqual(row["last_error_code"], "channel_not_found")
+
+            # Run log identifies the failing channel by ID.
+            fail_logs = [
+                e for e in fx.state.run_log()
+                if e["event"] == "adapter_poll_failed"
+            ]
+            self.assertEqual(len(fail_logs), 1)
+            self.assertIn("C_TYPO", fail_logs[0]["detail"])
+            self.assertIn("channel_not_found", fail_logs[0]["detail"])
+
+            # Next look STILL retries (C_TYPO was not silently suppressed).
+            fx.engine.collect_brief("afternoon")
+            row2 = fx.state.get_source_health("slack")
+            self.assertEqual(row2["consecutive_failures"], 2)
+        finally:
+            fx.cleanup()
+
+    def test_source_wide_auth_failures_still_fail_and_classify_as_auth(self):
+        # 1. Auth failure during discovery.
+        fx1 = EngineFixture(adapters={})
+        try:
+            adapter = SlackAdapter({
+                "all_channels": True,
+                "include_threads": False,
+                "_request": lambda m, p: {"ok": False, "error": "invalid_auth"},
+            }, state=fx1.state)
+            fx1.adapters["slack"] = adapter
+            fx1.engine.adapters["slack"] = adapter
+            fx1.state.set_watermark("slack", 1000.0)
+
+            fx1.engine.collect_brief("morning")
+            row = fx1.state.get_source_health("slack")
+            self.assertEqual(row["consecutive_failures"], 1)
+            self.assertEqual(row["last_error_class"], "auth")
+            self.assertEqual(row["last_error_code"], "invalid_auth")
+        finally:
+            fx1.cleanup()
+
+        # 2. Auth / missing_scope failure during history on a second channel.
+        fx2 = EngineFixture(adapters={})
+        try:
+            def history_auth_fail(method, params):
+                if method == "conversations.history":
+                    if params["channel"] == "C_OK":
+                        return {"ok": True, "messages": []}
+                    return {"ok": False, "error": "missing_scope"}
+                return {"ok": True}
+
+            adapter2 = SlackAdapter({
+                "channels": ["C_OK", "C_PRIV"],
+                "include_threads": False,
+                "_request": history_auth_fail,
+            }, state=fx2.state)
+            fx2.adapters["slack"] = adapter2
+            fx2.engine.adapters["slack"] = adapter2
+            fx2.state.set_watermark("slack", 1000.0)
+
+            fx2.engine.collect_brief("morning")
+            row2 = fx2.state.get_source_health("slack")
+            self.assertEqual(row2["consecutive_failures"], 1)
+            self.assertEqual(row2["last_error_class"], "auth")
+            self.assertEqual(row2["last_error_code"], "missing_scope")
+        finally:
+            fx2.cleanup()
+
+    def test_replies_isolate_thread_not_found_and_mid_poll_channel_loss(self):
+        def fake_request(method, params):
+            if method == "auth.test":
+                return {"ok": True, "user_id": "U_BOT"}
+            if method == "conversations.history":
+                return {"ok": True, "messages": []}
+            if method == "conversations.replies":
+                if params["channel"] == "C_VANISHED":
+                    return {"ok": False, "error": "channel_not_found"}
+                if params["ts"] == "1500.000100":
+                    return {"ok": False, "error": "thread_not_found"}
+                return {
+                    "ok": True,
+                    "messages": [
+                        {"ts": params["ts"], "user": "U_A", "text": "parent"},
+                        {"ts": "2100.000100", "user": "U_B", "text": "alive reply"},
+                    ],
+                }
+            if method == "users.info":
+                return {"ok": True, "user": {"name": params["user"]}}
+            return {"ok": False, "error": f"unexpected_{method}"}
+
+        adapter = SlackAdapter({
+            "channels": ["C_GOOD", "C_VANISHED"],
+            "include_threads": True,
+            "_request": fake_request,
+        })
+        adapter._record_thread("C_GOOD", "1500.000100", 1900.0)
+        adapter._record_thread("C_GOOD", "1600.000100", 1950.0)
+        adapter._record_thread("C_VANISHED", "1700.000100", 1960.0)
+
+        items = adapter.poll(2000.0)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].source_id, "C_GOOD:1600.000100:2100.000100")
+        self.assertIn("C_VANISHED", adapter._skipped_channels)
+        self.assertNotIn("C_GOOD", adapter._skipped_channels)
+
+    def test_fingerprint_isolates_not_found_channel_and_fails_on_all_bad(self):
+        calls = []
+
+        def fake_request(method, params):
+            if method == "conversations.history":
+                cid = params["channel"]
+                calls.append(cid)
+                if cid == "C_GONE":
+                    return {"ok": False, "error": "channel_not_found"}
+                return {"ok": True, "messages": [{"ts": "3000.000100"}]}
+            return {"ok": True}
+
+        adapter = SlackAdapter({
+            "channels": ["C_GONE", "C_LIVE"],
+            "_request": fake_request,
+        })
+        fp1 = adapter.fingerprint()
+        self.assertTrue(fp1)
+        self.assertEqual(calls, ["C_GONE", "C_LIVE"])
+
+        # Second fingerprint does not retry C_GONE.
+        calls.clear()
+        fp2 = adapter.fingerprint()
+        self.assertEqual(fp1, fp2)
+        self.assertEqual(calls, ["C_LIVE"])
+
+        # All channels failing still raises with channel ID.
+        bad_only = SlackAdapter({
+            "channels": ["C_GONE"],
+            "_request": fake_request,
+        })
+        with self.assertRaises(SourceUnavailable) as ctx:
+            bad_only.fingerprint()
+        self.assertIn("C_GONE", str(ctx.exception))
+        self.assertIn("channel_not_found", str(ctx.exception))
+
+    def test_resolve_channel_names_skips_single_not_found_channel(self):
+        def fake_request(method, params):
+            if method == "conversations.info":
+                if params["channel"] == "C_GONE":
+                    return {"ok": False, "error": "channel_not_found"}
+                return {"ok": True, "channel": {"name": "general"}}
+            return {"ok": True}
+
+        adapter = SlackAdapter({
+            "channels": ["C_GONE", "C_GEN"],
+            "_request": fake_request,
+        })
+        adapter._resolve_channel_names()
+        self.assertEqual(adapter._channel_names["C_GONE"], "")
+        self.assertEqual(adapter._channel_names["C_GEN"], "general")
 
 
 if __name__ == "__main__":

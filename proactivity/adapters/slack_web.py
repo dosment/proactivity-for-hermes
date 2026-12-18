@@ -12,6 +12,7 @@ Config (under `adapters.slack` in config.json):
                          (default false; merged with any explicit `channels`)
   exclude_channels:      channel IDs or names (with or without `#`) to skip
   channel_discovery_ttl: seconds to cache discovered channels (default 300)
+  channel_skip_ttl:      seconds to suppress retries for a not-found channel (default 3600)
   include_threads:       poll replies on active threads (default true)
   include_dms:           discover 1:1 DMs via conversations.list(types=im) (default false)
   include_bot_dms:       legacy alias for `include_dms` (default false)
@@ -51,11 +52,50 @@ _IGNORED_SUBTYPES = frozenset({
     "tombstone",
 })
 
+# Channel-level errors that mean one specific channel cannot be read right now
+# (deleted, archived, left, or an unreadable DM) without implying a source-wide
+# outage (#94).
+_CHANNEL_SKIP_ERRORS = frozenset({
+    "channel_not_found",
+    "not_in_channel",
+    "is_archived",
+    "method_not_supported_for_channel_type",
+})
+
+# Thread-level errors that mean one tracked thread parent is gone (#94).
+_THREAD_SKIP_ERRORS = frozenset({
+    "thread_not_found",
+    "message_not_found",
+})
+
 _NOT_FOUND_ERRORS = frozenset({
     "message_not_found",
     "thread_not_found",
     "channel_not_found",
 })
+
+_KNOWN_SKIP_ERRORS = _CHANNEL_SKIP_ERRORS | _THREAD_SKIP_ERRORS
+
+
+class _SlackApiError(SourceUnavailable):
+    """SourceUnavailable carrying Slack's fixed error code and channel ID."""
+
+    def __init__(self, message: str, error_code: str = "",
+                 channel_id: str = ""):
+        super().__init__(message)
+        self.error_code = error_code
+        self.channel_id = channel_id
+
+
+def _slack_error_code(exc: BaseException) -> Optional[str]:
+    code = getattr(exc, "error_code", "")
+    if isinstance(code, str) and code.strip():
+        return code.strip().lower()
+    text = str(exc).lower()
+    for candidate in _KNOWN_SKIP_ERRORS:
+        if re.search(rf"\b{re.escape(candidate)}\b", text):
+            return candidate
+    return None
 
 
 def _slack_ts_to_float(ts: Any) -> float:
@@ -87,6 +127,8 @@ class SlackAdapter(SourceAdapter):
         }
         self.channel_discovery_ttl = max(
             0.0, float(settings.get("channel_discovery_ttl", 300.0)))
+        self.channel_skip_ttl = max(
+            0.0, float(settings.get("channel_skip_ttl", 3600.0)))
         self.include_threads = bool(settings.get("include_threads", True))
         self.include_bot_dms = bool(settings.get("include_bot_dms", False))
         self.include_dms = bool(
@@ -125,6 +167,8 @@ class SlackAdapter(SourceAdapter):
         self._discovered_at: float = 0.0
         self._discovery_failed = False
         self._discovery_retry_at = 0.0
+        self._skipped_channels: dict[str, float] = {}
+        self._logged_skipped_channels: set[str] = set()
         self._bot_user_id: Optional[str] = None
         self._auth_is_user: Optional[bool] = None
         self._auth_checked = False
@@ -219,6 +263,9 @@ class SlackAdapter(SourceAdapter):
             try:
                 data = self._api("conversations.info", {"channel": cid})
             except Exception as exc:
+                if _slack_error_code(exc) in _CHANNEL_SKIP_ERRORS:
+                    self._channel_names[cid] = ""
+                    continue
                 from ..health import classify_error
                 text = str(exc).lower()
                 if classify_error(exc)[0] == "auth" \
@@ -342,6 +389,7 @@ class SlackAdapter(SourceAdapter):
 
     def _api(self, method: str, params: Optional[dict[str, Any]] = None) -> dict:
         params = {k: v for k, v in (params or {}).items() if v is not None}
+        cid = str(params.get("channel") or "").strip()
         if self._request is not None:
             try:
                 data = self._request(method, params)
@@ -371,8 +419,9 @@ class SlackAdapter(SourceAdapter):
                     raise SourceUnavailable(
                         f"Slack rate limited (429, Retry-After={retry})"
                     ) from exc
+                suffix = f" ({cid})" if cid else ""
                 raise SourceUnavailable(
-                    f"Slack HTTP {exc.code} on {method}") from exc
+                    f"Slack HTTP {exc.code} on {method}{suffix}") from exc
             except Exception as exc:
                 raise SourceUnavailable(
                     f"Slack {method} request failed: {exc}") from exc
@@ -381,7 +430,16 @@ class SlackAdapter(SourceAdapter):
             raise SourceUnavailable(f"Slack {method} returned non-object")
         if not data.get("ok"):
             err = str(data.get("error") or "unknown_error")
-            raise SourceUnavailable(f"Slack {method} error: {err}")
+            if cid:
+                raise _SlackApiError(
+                    f"Slack {method} error ({cid}): {err}",
+                    error_code=err,
+                    channel_id=cid,
+                )
+            raise _SlackApiError(
+                f"Slack {method} error: {err}",
+                error_code=err,
+            )
         return data
 
     def _ensure_bot_user_id(self) -> Optional[str]:
@@ -484,19 +542,56 @@ class SlackAdapter(SourceAdapter):
             payload=payload,
         )
 
+    def _is_channel_skipped(self, channel_id: str,
+                            now: Optional[float] = None) -> bool:
+        expires = self._skipped_channels.get(channel_id)
+        if expires is None:
+            return False
+        ts = time.time() if now is None else now
+        if ts >= expires:
+            self._skipped_channels.pop(channel_id, None)
+            return False
+        return True
+
+    def _mark_channel_skipped(self, channel_id: str,
+                              error_code: str) -> None:
+        """Drop a not-found channel from cached discovery, suppress retries
+        for `channel_skip_ttl`, and log the skip once per channel (#94)."""
+        if self._discovered_channels is not None \
+                and channel_id in self._discovered_channels:
+            self._discovered_channels = [
+                c for c in self._discovered_channels if c != channel_id
+            ]
+        if self.channel_skip_ttl > 0.0:
+            self._skipped_channels[channel_id] = (
+                time.time() + self.channel_skip_ttl
+            )
+        if channel_id not in self._logged_skipped_channels:
+            self._logged_skipped_channels.add(channel_id)
+            if self._state is not None:
+                self._state.log(
+                    "info",
+                    "slack_channel_skipped",
+                    f"channel={channel_id} error={error_code}",
+                )
+
     def _target_channels(self) -> list[str]:
+        now = time.time()
         chans: list[str] = []
         for cid in self.channels:
-            if cid not in chans and not self._is_excluded(cid):
+            if cid not in chans and not self._is_excluded(cid) \
+                    and not self._is_channel_skipped(cid, now):
                 chans.append(cid)
         if self.all_channels:
             for cid in self._discover_member_channels():
-                if cid not in chans and not self._is_excluded(cid):
+                if cid not in chans and not self._is_excluded(cid) \
+                        and not self._is_channel_skipped(cid, now):
                     chans.append(cid)
         if self.include_dms:
             for ch in self._paginated_channels("im"):
                 cid = str(ch.get("id") or "").strip()
-                if cid and cid not in chans and not self._is_excluded(cid):
+                if cid and cid not in chans and not self._is_excluded(cid) \
+                        and not self._is_channel_skipped(cid, now):
                     chans.append(cid)
         return chans
 
@@ -554,16 +649,28 @@ class SlackAdapter(SourceAdapter):
             float(since) - self.thread_lookback_days * 86400.0
             if float(since) > 0.0 else 0.0
         )
-        for cid in self._target_channels():
-            messages = self._paginated_messages(
-                "conversations.history",
-                {
-                    "channel": cid,
-                    "oldest": f"{float(since):.6f}",
-                    "inclusive": "false",
-                    "limit": 100,
-                },
-            )
+        targets = self._target_channels()
+        healthy_channels: set[str] = set()
+        skipped_channels: list[tuple[str, str, SourceUnavailable]] = []
+        for cid in targets:
+            try:
+                messages = self._paginated_messages(
+                    "conversations.history",
+                    {
+                        "channel": cid,
+                        "oldest": f"{float(since):.6f}",
+                        "inclusive": "false",
+                        "limit": 100,
+                    },
+                )
+            except SourceUnavailable as exc:
+                code = _slack_error_code(exc)
+                if code in _CHANNEL_SKIP_ERRORS:
+                    skipped_channels.append((cid, code, exc))
+                    continue
+                raise
+            healthy_channels.add(cid)
+            self._logged_skipped_channels.discard(cid)
             fresh_parent_latest: dict[str, float] = {}
             for msg in messages:
                 parent_ts = str(msg.get("ts") or "")
@@ -591,16 +698,26 @@ class SlackAdapter(SourceAdapter):
                     latest_reply = fresh_parent_latest[parent_ts]
                     if latest_reply == 0.0 or latest_reply <= since:
                         continue
-                replies = self._paginated_messages(
-                    "conversations.replies",
-                    {
-                        "channel": cid,
-                        "ts": parent_ts,
-                        "oldest": f"{float(since):.6f}",
-                        "inclusive": "false",
-                        "limit": 100,
-                    },
-                )
+                try:
+                    replies = self._paginated_messages(
+                        "conversations.replies",
+                        {
+                            "channel": cid,
+                            "ts": parent_ts,
+                            "oldest": f"{float(since):.6f}",
+                            "inclusive": "false",
+                            "limit": 100,
+                        },
+                    )
+                except SourceUnavailable as exc:
+                    code = _slack_error_code(exc)
+                    if code in _THREAD_SKIP_ERRORS:
+                        continue
+                    if code in _CHANNEL_SKIP_ERRORS:
+                        healthy_channels.discard(cid)
+                        skipped_channels.append((cid, code, exc))
+                        break
+                    raise
                 max_reply_ts = 0.0
                 for reply in replies:
                     r_ts_str = str(reply.get("ts") or "")
@@ -618,6 +735,11 @@ class SlackAdapter(SourceAdapter):
                         items.append(r_item)
                 if max_reply_ts > 0.0:
                     self._record_thread(cid, parent_ts, max_reply_ts)
+
+        if targets and not healthy_channels and skipped_channels:
+            raise skipped_channels[0][2]
+        for cid, code, _exc in skipped_channels:
+            self._mark_channel_skipped(cid, code)
         return items
 
     def fetch(self, source_id: str) -> Optional[Item]:
@@ -654,8 +776,7 @@ class SlackAdapter(SourceAdapter):
                     },
                 )
         except SourceUnavailable as exc:
-            msg = str(exc).lower()
-            if any(err in msg for err in _NOT_FOUND_ERRORS):
+            if _slack_error_code(exc) in _NOT_FOUND_ERRORS:
                 return None
             raise
 
@@ -676,12 +797,28 @@ class SlackAdapter(SourceAdapter):
         `terminal.env_passthrough`; verified in the v2 live pass, #50).
         """
         tokens: list[str] = []
-        for cid in self._target_channels():
-            data = self._api(
-                "conversations.history", {"channel": cid, "limit": 1})
+        targets = self._target_channels()
+        ok_channels = 0
+        skipped_channels: list[tuple[str, str, SourceUnavailable]] = []
+        for cid in targets:
+            try:
+                data = self._api(
+                    "conversations.history", {"channel": cid, "limit": 1})
+            except SourceUnavailable as exc:
+                code = _slack_error_code(exc)
+                if code in _CHANNEL_SKIP_ERRORS:
+                    skipped_channels.append((cid, code, exc))
+                    continue
+                raise
+            ok_channels += 1
+            self._logged_skipped_channels.discard(cid)
             msgs = data.get("messages") or []
             if msgs and msgs[0].get("ts"):
                 tokens.append(f"{cid}:{msgs[0]['ts']}")
+        if targets and ok_channels == 0 and skipped_channels:
+            raise skipped_channels[0][2]
+        for cid, code, _exc in skipped_channels:
+            self._mark_channel_skipped(cid, code)
         if not tokens:
             return ""
         tokens.sort()

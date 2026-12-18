@@ -58,6 +58,33 @@ class ClassifyErrorTests(unittest.TestCase):
         self.assertEqual(cls, "auth")
         self.assertNotIn("SECRET", code)
 
+    def test_slack_fixed_vocabulary_error_codes(self):
+        cases = [
+            ("Slack conversations.history error (C01234567): channel_not_found",
+             ("other", "channel_not_found")),
+            ("Slack conversations.history error (C01234567): not_in_channel",
+             ("other", "not_in_channel")),
+            ("Slack conversations.history error (C01234567): is_archived",
+             ("other", "is_archived")),
+            ("Slack conversations.replies error (C01234567): thread_not_found",
+             ("other", "thread_not_found")),
+            ("Slack conversations.history error (C01234567): "
+             "method_not_supported_for_channel_type",
+             ("other", "method_not_supported_for_channel_type")),
+            ("Slack conversations.history error (C01234567): invalid_auth",
+             ("auth", "invalid_auth")),
+            ("Slack conversations.history error (C01234567): missing_scope",
+             ("auth", "missing_scope")),
+            ("Slack conversations.list error: not_allowed_token_type",
+             ("auth", "not_allowed_token_type")),
+            ("Slack conversations.history error (C01234567): ratelimited",
+             ("rate_limit", "rate_limited")),
+        ]
+        for message, expected in cases:
+            cls, code = health.classify_error(SourceUnavailable(message))
+            self.assertEqual((cls, code), expected, message)
+            self.assertNotIn("C01234567", code)
+
 
 def info_judge(brief):
     if not brief["items"]:
