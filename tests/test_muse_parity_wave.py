@@ -37,16 +37,21 @@ from proactivity.look import (
     PENDING_UNDATED_REMIND_COOLDOWN,
 )
 from proactivity.runtime import PluginRuntime, skill_path
-from proactivity.triggers import DispatchCronBackend, ManifestCronBackend
+from proactivity.state import StateStore
+from proactivity.triggers import (DeferredCronBackend, DispatchCronBackend,
+                                  ManifestCronBackend, register_triggers)
 from tests.fakes import EngineFixture, FakeAdapter, make_item
 
 
 class _FakeCtx:
     def __init__(self, data_dir: Path, *, cron_ready: bool = False,
+                 cron_error: str | None = None,
                  with_prompt_api: bool = True, in_cron: bool = False):
         self.state = type("S", (), {"data_dir": str(data_dir)})()
         self.cron_ready = cron_ready
+        self.cron_error = cron_error
         self.in_cron = in_cron
+        self.dispatch_calls = []
         self.tools = {}
         self.hooks = {}
         self.commands = {}
@@ -84,8 +89,11 @@ class _FakeCtx:
         return {"job_id": "j1"} if self.in_cron else None
 
     def dispatch_tool(self, name, args):
+        self.dispatch_calls.append((name, dict(args)))
         if not self.cron_ready:
-            return f"unknown tool: {name}"
+            return json.dumps({"error": f"Unknown tool: {name}"})
+        if self.cron_error is not None:
+            return json.dumps({"success": False, "error": self.cron_error})
         action = args.get("action")
         if action == "list":
             return json.dumps({"jobs": list(self.created_jobs)})
@@ -102,13 +110,14 @@ class _FakeCtx:
 
 
 class Issue82CronRetryTests(unittest.TestCase):
-    def test_first_load_fallback_then_successful_retry_logs_no_error(self):
+    def test_first_load_deferred_then_successful_retry_logs_no_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = _FakeCtx(Path(tmp), cron_ready=False)
             rt = PluginRuntime(ctx=ctx, config=Config(data_dir=Path(tmp)))
             try:
                 rt.start()
-                self.assertIsInstance(rt.cron_backend, ManifestCronBackend)
+                self.assertIsInstance(rt.cron_backend, DeferredCronBackend)
+                self.assertFalse((Path(tmp) / "cron-jobs.json").exists())
                 self.assertTrue(rt._cron_needs_retry)
                 errors = [r for r in rt.state.run_log()
                           if r["level"] == "error"]
@@ -118,6 +127,7 @@ class Issue82CronRetryTests(unittest.TestCase):
                 self.assertEqual(len(deferred), 1)
                 status = json.loads(rt.tool_status({}))
                 self.assertEqual(status["cron_health"]["state"], "deferred")
+                self.assertEqual(status["cron_health"]["deferred_attempts"], 1)
 
                 # Built-in tools become available before first session starts.
                 ctx.cron_ready = True
@@ -129,17 +139,116 @@ class Issue82CronRetryTests(unittest.TestCase):
                                            level="error"), 0)
                 status = json.loads(rt.tool_status({}))
                 self.assertEqual(status["cron_health"]["state"], "ok")
+                self.assertEqual(status["cron_health"]["deferred_attempts"], 0)
             finally:
                 rt.close()
 
-    def test_failed_session_retry_stays_retryable_and_countable(self):
+    def test_session_retry_without_cron_tool_stays_deferred_without_error_or_manifest(self):
+        """Issue #97: a retry launched from a session whose dispatch_tool
+        returns 'unknown tool' for both cron tool names must defer at info
+        level without logging cron_dispatch_failed or writing cron-jobs.json."""
         with tempfile.TemporaryDirectory() as tmp:
             ctx = _FakeCtx(Path(tmp), cron_ready=False)
             rt = PluginRuntime(ctx=ctx, config=Config(data_dir=Path(tmp)))
             try:
                 rt.start()
-                # First session-start retry fails too.
+                rt.hook_session_start(session_id="subagent-1")
+                rt.hook_session_start(session_id="subagent-2")
+
+                self.assertIsInstance(rt.cron_backend, DeferredCronBackend)
+                self.assertTrue(rt._cron_needs_retry)
+                self.assertEqual(rt._cron_retry_failures, 0)
+                self.assertEqual(rt._cron_deferred_attempts, 3)
+                self.assertFalse((Path(tmp) / "cron-jobs.json").exists())
+                self.assertEqual(
+                    rt.state.count_run_log("cron_dispatch_failed",
+                                           level="error"), 0)
+                deferred = [r for r in rt.state.run_log()
+                            if r["event"] == "cron_dispatch_deferred"]
+                self.assertEqual(len(deferred), 3)
+                self.assertTrue(all(r["level"] == "info" for r in deferred))
+                probed_names = {name for name, _ in ctx.dispatch_calls}
+                self.assertEqual(probed_names, {"cronjob_manage", "cronjob"})
+                status = json.loads(rt.tool_status({}))
+                self.assertEqual(status["cron_health"]["state"], "deferred")
+                self.assertEqual(status["cron_health"]["retry_failures"], 0)
+                self.assertEqual(status["cron_health"]["deferred_attempts"], 3)
+                self.assertEqual(status["cron_health"]["dispatch_failures"], 0)
+
+                # Once a full session exposes the cron tool, registration succeeds.
+                ctx.cron_ready = True
+                rt.hook_session_start(session_id="interactive-1")
+                self.assertIsInstance(rt.cron_backend, DispatchCronBackend)
+                self.assertFalse(rt._cron_needs_retry)
+                self.assertEqual(rt._cron_deferred_attempts, 0)
+                self.assertGreater(len(ctx.created_jobs), 0)
+                status = json.loads(rt.tool_status({}))
+                self.assertEqual(status["cron_health"]["state"], "ok")
+            finally:
+                rt.close()
+
+    def test_cron_session_start_skips_registration_retry(self):
+        """Issue #97: cron sessions should not retry cron registration."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _FakeCtx(Path(tmp), cron_ready=False)
+            rt = PluginRuntime(ctx=ctx, config=Config(data_dir=Path(tmp)))
+            try:
+                rt.start()
+                calls_after_start = len(ctx.dispatch_calls)
+                rt.hook_session_start(session_id="cron_123", platform="cron")
+                rt.hook_session_start(session_id="cron_456")
+                ctx.in_cron = True
+                rt.hook_session_start(session_id="sess-inside-cron")
+                ctx.in_cron = False
+
+                self.assertEqual(len(ctx.dispatch_calls), calls_after_start)
+                self.assertTrue(rt._cron_needs_retry)
+                self.assertEqual(rt._cron_deferred_attempts, 1)
+                self.assertEqual(
+                    rt.state.count_run_log("cron_dispatch_failed",
+                                           level="error"), 0)
+            finally:
+                rt.close()
+
+    def test_register_triggers_retry_path_defers_when_both_cron_names_unknown(self):
+        """Issue #97: direct regression test for register_triggers(..., initial_load=False)
+        when dispatch_tool returns 'unknown tool' for both cronjob_manage and cronjob."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _FakeCtx(Path(tmp), cron_ready=False)
+            cfg = Config(data_dir=Path(tmp))
+            state = StateStore(cfg.state_db_path)
+            try:
+                backend, lines = register_triggers(
+                    ctx, cfg, state, initial_load=False)
+                self.assertIsInstance(backend, DeferredCronBackend)
+                self.assertFalse((Path(tmp) / "cron-jobs.json").exists())
+                self.assertTrue(any("deferred" in line for line in lines))
+                self.assertEqual(
+                    state.count_run_log("cron_dispatch_failed",
+                                        level="error"), 0)
+                deferred = [r for r in state.run_log()
+                            if r["event"] == "cron_dispatch_deferred"]
+                self.assertEqual(len(deferred), 1)
+                self.assertEqual(deferred[0]["level"], "info")
+                self.assertEqual(
+                    [name for name, _ in ctx.dispatch_calls],
+                    ["cronjob_manage", "cronjob"],
+                )
+            finally:
+                state.close()
+
+    def test_real_cron_tool_error_on_retry_logs_error_and_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _FakeCtx(Path(tmp), cron_ready=False)
+            rt = PluginRuntime(ctx=ctx, config=Config(data_dir=Path(tmp)))
+            try:
+                rt.start()
+                # Cron tool is present during session start, but fails with a real error.
+                ctx.cron_ready = True
+                ctx.cron_error = "cron store locked"
                 rt.hook_session_start(session_id="sess-1")
+                self.assertIsInstance(rt.cron_backend, ManifestCronBackend)
+                self.assertTrue((Path(tmp) / "cron-jobs.json").exists())
                 self.assertTrue(rt._cron_needs_retry)
                 self.assertEqual(rt._cron_retry_failures, 1)
                 self.assertEqual(
@@ -149,12 +258,13 @@ class Issue82CronRetryTests(unittest.TestCase):
                 self.assertEqual(status["cron_health"]["state"], "failing")
                 self.assertEqual(status["cron_health"]["dispatch_failures"], 1)
 
-                # Second retry still runs and recovers once tool answers.
-                ctx.cron_ready = True
+                # Second retry recovers once the present cron tool stops erroring.
+                ctx.cron_error = None
                 rt.hook_session_start(session_id="sess-2")
                 self.assertFalse(rt._cron_needs_retry)
                 self.assertEqual(rt._cron_retry_failures, 0)
                 self.assertIsInstance(rt.cron_backend, DispatchCronBackend)
+                self.assertFalse((Path(tmp) / "cron-jobs.json").exists())
                 status = json.loads(rt.tool_status({}))
                 self.assertEqual(status["cron_health"]["state"], "ok")
             finally:

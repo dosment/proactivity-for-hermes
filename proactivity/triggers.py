@@ -15,12 +15,19 @@ therefore puts registration behind the CronBackend interface:
                         proactivity-* jobs are removed, and if the job
                         list cannot be read at all, nothing is created,
                         because creating blind is how duplicates happen.
-  ManifestCronBackend   fallback. Writes cron-jobs.json into the plugin
-                        data directory describing the same jobs, and
-                        logs that an operator (or the agent in a normal
-                        session) still needs to create them. Nothing is
-                        silently half-registered: the status tool
-                        reports which backend is active.
+  DeferredCronBackend   non-error deferral. Returned when neither
+                        `cronjob_manage` nor `cronjob` is exposed in the
+                        current process/session ("unknown tool"). Logs at
+                        info level without writing `cron-jobs.json`, while
+                        keeping session-start retries armed until a
+                        session with cron access reconciles the jobs
+                        (issues #82, #97).
+  ManifestCronBackend   error fallback. Writes cron-jobs.json into the
+                        plugin data directory when a present cron tool
+                        returns a real error, and logs that an operator
+                        (or the agent in a normal session) still needs to
+                        create them. Nothing is silently half-registered:
+                        the status tool reports which backend is active.
 
 Delivery targets: Hermes cron accepts comma-combined deliver targets
 (for example "origin,telegram"), so the `both` route maps to
@@ -748,8 +755,9 @@ def desired_jobs(config: Config,
 
 
 class CronToolUnavailableError(RuntimeError):
-    """Raised when neither cronjob_manage nor cronjob is registered yet
-    in the host (expected during early plugin-load startup races, #82)."""
+    """Raised when neither cronjob_manage nor cronjob is exposed in the
+    current process/session (startup load race or restricted session,
+    issues #82, #97)."""
 
 
 class CronBackend:
@@ -842,6 +850,8 @@ class DispatchCronBackend(CronBackend):
         the optional fields if the tool rejects the arguments."""
         try:
             return self._dispatch(args)
+        except CronToolUnavailableError:
+            raise
         except Exception:
             trimmed = {k: v for k, v in args.items()
                        if k not in self.OPTIONAL_FIELDS}
@@ -981,6 +991,20 @@ class DispatchCronBackend(CronBackend):
         return lines
 
 
+class DeferredCronBackend(CronBackend):
+    """Non-error deferral when the cron management tool is not exposed in
+    the current process/session (issues #82, #97). Does not write
+    `cron-jobs.json` so status never falsely claims jobs need manual
+    creation while keeping session-start retries armed."""
+
+    def register(self, jobs: list[dict]) -> list[str]:
+        return [
+            "cron registration deferred: cron management tool is not "
+            "exposed in this session; will retry when a session with "
+            "cron access starts."
+        ]
+
+
 class ManifestCronBackend(CronBackend):
     def __init__(self, data_dir: Path):
         self.path = Path(data_dir) / "cron-jobs.json"
@@ -997,14 +1021,18 @@ class ManifestCronBackend(CronBackend):
 
 def register_triggers(ctx, config: Config, state, *,
                       initial_load: bool = False) -> tuple[CronBackend, list]:
-    """Try the dispatch backend; fall back to the manifest backend.
+    """Try the dispatch backend; defer if the cron tool is absent, or fall
+    back to the manifest backend on a real cron tool error.
 
-    On initial plugin load (issue #82), register(ctx) can run before
-    Hermes registers its built-in cron tools. That startup race logs at
-    info (cron_dispatch_deferred) so the session-start retry can settle
-    it quietly; any other dispatch error or any failed retry logs at
-    error (cron_dispatch_failed).
+    When neither `cronjob_manage` nor `cronjob` is exposed in the current
+    process/session (`CronToolUnavailableError`), both load-time and
+    session-start retry paths treat it as deferred (info-level
+    `cron_dispatch_deferred`, `DeferredCronBackend`, no `cron-jobs.json`
+    written; issues #82, #97). Any real error from a present cron tool
+    logs at error (`cron_dispatch_failed`) and falls back to
+    `ManifestCronBackend`.
     """
+    del initial_load  # kept for caller compatibility; both paths classify identically
     monitor_script = None
     urgent_monitor_script = None
     scripts_dir = resolve_scripts_dir(ctx, config)
@@ -1033,10 +1061,11 @@ def register_triggers(ctx, config: Config, state, *,
     try:
         lines = backend.register(jobs)
         return backend, lines
+    except CronToolUnavailableError as exc:
+        state.log("info", "cron_dispatch_deferred", str(exc))
+        deferred = DeferredCronBackend()
+        return deferred, deferred.register(jobs)
     except Exception as exc:
-        if initial_load and isinstance(exc, CronToolUnavailableError):
-            state.log("info", "cron_dispatch_deferred", str(exc))
-        else:
-            state.log("error", "cron_dispatch_failed", str(exc))
-        backend = ManifestCronBackend(config.data_dir)
-        return backend, backend.register(jobs)
+        state.log("error", "cron_dispatch_failed", str(exc))
+        fallback = ManifestCronBackend(config.data_dir)
+        return fallback, fallback.register(jobs)
