@@ -96,6 +96,22 @@ class RegistrationTests(unittest.TestCase):
             })
             self.assertEqual(set(ctx.hooks),
                              {"on_session_start", "on_session_end"})
+            # plugin.yaml provides_tools must match every registered tool so
+            # `hermes plugins validate` stays green when tools are added.
+            manifest_tools = set()
+            in_tools = False
+            for raw_line in (REPO_ROOT / "plugin.yaml").read_text(
+                    encoding="utf-8").splitlines():
+                stripped = raw_line.strip()
+                if stripped == "provides_tools:":
+                    in_tools = True
+                    continue
+                if in_tools:
+                    if raw_line.startswith("  - "):
+                        manifest_tools.add(raw_line[4:].strip())
+                    elif stripped and not stripped.startswith("#"):
+                        in_tools = False
+            self.assertEqual(manifest_tools, set(ctx.tools))
             self.assertIn("proactivity", ctx.commands)
             # Issue #24: the slash command carries an args_hint so
             # platforms like Discord register it with arguments.
