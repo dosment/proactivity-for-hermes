@@ -29,7 +29,7 @@ from .preferences import PreferencesFile
 from .slack_buttons import (ACTION_ID_RE, SlackButtonBridge,
                             report_decision_pending_id)
 from .state import StateStore
-from .triggers import ManifestCronBackend, register_triggers
+from .triggers import DeferredCronBackend, ManifestCronBackend, register_triggers
 
 
 def _json(payload) -> str:
@@ -94,6 +94,7 @@ class PluginRuntime:
         self.cron_lines: list[str] = []
         self._cron_needs_retry = False
         self._cron_retry_failures = 0
+        self._cron_deferred_attempts = 0
         self._fp_stop = threading.Event()
         self._fp_thread: Optional[threading.Thread] = None
         self.slack_buttons = SlackButtonBridge(self)
@@ -112,9 +113,16 @@ class PluginRuntime:
             self.cron_backend, self.cron_lines = register_triggers(
                 self.ctx, self.config, self.state, initial_load=True)
             self._cron_needs_retry = isinstance(
-                self.cron_backend, ManifestCronBackend)
-            if not self._cron_needs_retry:
+                self.cron_backend, (DeferredCronBackend, ManifestCronBackend))
+            if isinstance(self.cron_backend, DeferredCronBackend):
+                self._cron_deferred_attempts = 1
                 self._cron_retry_failures = 0
+            elif isinstance(self.cron_backend, ManifestCronBackend):
+                self._cron_retry_failures = 1
+                self._cron_deferred_attempts = 0
+            else:
+                self._cron_retry_failures = 0
+                self._cron_deferred_attempts = 0
             for line in self.cron_lines:
                 self.state.log("info", "cron_registration", line)
         self._maybe_start_fingerprint_thread()
@@ -209,6 +217,24 @@ class PluginRuntime:
         self.preferences = self.prefs_file.load()
         self.engine.preferences = self.preferences
 
+    def _is_cron_session(self, session_info=None) -> bool:
+        """True when the current call belongs to a Hermes cron run."""
+        info = session_info if isinstance(session_info, dict) \
+            or hasattr(session_info, "get") else {}
+        if str(info.get("platform") or "").strip().lower() == "cron":
+            return True
+        if str(info.get("session_id") or "").startswith("cron_"):
+            return True
+        if self.ctx is not None:
+            cron_exec = getattr(self.ctx, "current_cron_execution", None)
+            if callable(cron_exec):
+                try:
+                    if cron_exec():
+                        return True
+                except Exception:
+                    pass
+        return False
+
     def render_system_prompt_section(self, session_info=None) -> str:
         """Compact, cache-friendly live-chat guidance registered with
         Hermes's register_system_prompt_section API (issue #85).
@@ -216,20 +242,8 @@ class PluginRuntime:
         Returns an empty string for cron sessions (which already preload
         proactivity:proactivity), or when proactivity is paused or off.
         """
-        info = session_info if isinstance(session_info, dict) \
-            or hasattr(session_info, "get") else {}
-        if str(info.get("platform") or "").strip().lower() == "cron":
+        if self._is_cron_session(session_info):
             return ""
-        if str(info.get("session_id") or "").startswith("cron_"):
-            return ""
-        if self.ctx is not None:
-            cron_exec = getattr(self.ctx, "current_cron_execution", None)
-            if callable(cron_exec):
-                try:
-                    if cron_exec():
-                        return ""
-                except Exception:
-                    pass
         try:
             self.refresh_preferences()
         except Exception:
@@ -476,9 +490,9 @@ class PluginRuntime:
         return out
 
     def _cron_health_status(self) -> dict:
-        """Cron registration health for status (issue #82): ok when
-        dispatched, deferred while awaiting the first session-start
-        retry after a startup race, failing once a retry also fails."""
+        """Cron registration health for status (issues #82, #97): ok when
+        dispatched, deferred while awaiting a session that exposes the cron
+        management tool, failing once a present cron tool returns an error."""
         dispatch_failures = self.state.count_run_log(
             "cron_dispatch_failed", level="error")
         if self._cron_needs_retry:
@@ -489,6 +503,7 @@ class PluginRuntime:
             "state": state,
             "needs_retry": self._cron_needs_retry,
             "retry_failures": self._cron_retry_failures,
+            "deferred_attempts": self._cron_deferred_attempts,
             "dispatch_failures": dispatch_failures,
         }
 
@@ -1597,32 +1612,39 @@ class PluginRuntime:
     def hook_session_start(self, **kwargs) -> None:
         self.state.log("info", "session_start",
                        str(kwargs.get("session_id", "")))
-        if self._cron_needs_retry and self.ctx is not None:
-            # If register(ctx) ran before Hermes built-in tools were
-            # registered and fell back to cron-jobs.json, keep retrying
-            # on session start until dispatch actually succeeds (#82).
-            manifest_path = (
-                self.cron_backend.path
-                if isinstance(self.cron_backend, ManifestCronBackend)
-                else None
-            )
-            backend, lines = register_triggers(
-                self.ctx, self.config, self.state, initial_load=False)
-            self.cron_backend = backend
-            self.cron_lines = lines
-            if not isinstance(backend, ManifestCronBackend):
-                self._cron_needs_retry = False
-                self._cron_retry_failures = 0
-                for line in lines:
-                    self.state.log("info", "cron_registration_retry", line)
-                if manifest_path is not None:
-                    try:
-                        manifest_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            else:
-                self._cron_needs_retry = True
-                self._cron_retry_failures += 1
+        if not self._cron_needs_retry or self.ctx is None:
+            return
+        if self._is_cron_session(kwargs):
+            return
+        # If register(ctx) ran before Hermes built-in tools were
+        # registered or in a session without the cron tool, keep retrying
+        # on non-cron session starts until dispatch actually succeeds
+        # (#82, #97).
+        manifest_path = (
+            self.cron_backend.path
+            if isinstance(self.cron_backend, ManifestCronBackend)
+            else self.config.data_dir / "cron-jobs.json"
+        )
+        backend, lines = register_triggers(
+            self.ctx, self.config, self.state, initial_load=False)
+        self.cron_backend = backend
+        self.cron_lines = lines
+        if isinstance(backend, DeferredCronBackend):
+            self._cron_needs_retry = True
+            self._cron_deferred_attempts += 1
+        elif isinstance(backend, ManifestCronBackend):
+            self._cron_needs_retry = True
+            self._cron_retry_failures += 1
+        else:
+            self._cron_needs_retry = False
+            self._cron_retry_failures = 0
+            self._cron_deferred_attempts = 0
+            for line in lines:
+                self.state.log("info", "cron_registration_retry", line)
+            try:
+                manifest_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def hook_session_end(self, **kwargs) -> None:
         """Queue the finished session for its quiet look-back.

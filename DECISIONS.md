@@ -543,13 +543,16 @@ Audited the open roadmap against Hermes core (`hermes_cli/plugins_context.py`,
 `agent/system_prompt.py`, `cron/scheduler.py`, `hermes_cli/plugins_injection.py`)
 to reach Muse parity without overbuilding:
 
-- **Cron startup-race retry & health (#82).** `DispatchCronBackend._dispatch`
-  now raises `CronToolUnavailableError` when neither `cronjob_manage` nor
-  `cronjob` is registered yet; initial load logs that startup race at `info`
-  (`cron_dispatch_deferred`), while `hook_session_start` keeps
-  `_cron_needs_retry` armed until dispatch actually succeeds and logs any
-  failed retry at `error` (`cron_dispatch_failed`), surfaced in
-  `/proactivity status` under `cron_health`.
+- **Cron startup-race retry & health (#82, #97).** `DispatchCronBackend._dispatch`
+  raises `CronToolUnavailableError` when neither `cronjob_manage` nor `cronjob`
+  is exposed in the current process/session ("unknown tool"). Both initial load
+  and `hook_session_start` retries classify that identically as deferred at
+  `info` (`cron_dispatch_deferred`, returning `DeferredCronBackend` without
+  writing `cron-jobs.json`), while skipping retries inside cron sessions
+  altogether. Real errors from a present cron tool still log at `error`
+  (`cron_dispatch_failed`), fall back to `ManifestCronBackend`, and flip
+  `/proactivity status` `cron_health.state` to `"failing"` until a retry
+  succeeds.
 - **Code-side status-filler guard (#83).** `match_status_filler` in
   `proactivity/gates.py` rejects model-submitted adapter-health or all-clear
   filler candidates on summary/detail text regardless of cited evidence or

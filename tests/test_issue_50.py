@@ -476,7 +476,7 @@ class HermesReviewFixesTests(unittest.TestCase):
                 rt.close()
 
     def test_cron_fallback_retries_once_on_session_start(self):
-        from proactivity.triggers import DispatchCronBackend, ManifestCronBackend
+        from proactivity.triggers import DeferredCronBackend, DispatchCronBackend
 
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
@@ -492,7 +492,7 @@ class HermesReviewFixesTests(unittest.TestCase):
                 def dispatch_tool(self, name: str, args: dict):
                     calls.append((name, args.get("action")))
                     if not ready[0]:
-                        return json.dumps({"error": "unknown tool: cronjob_manage"})
+                        return json.dumps({"error": f"unknown tool: {name}"})
                     if args.get("action") == "list":
                         return json.dumps({"jobs": []})
                     return json.dumps({"ok": True})
@@ -500,9 +500,9 @@ class HermesReviewFixesTests(unittest.TestCase):
             rt = PluginRuntime(DelayedBuiltinsCtx(), config=Config.load(data_dir))
             try:
                 rt.start()
-                self.assertIsInstance(rt.cron_backend, ManifestCronBackend)
+                self.assertIsInstance(rt.cron_backend, DeferredCronBackend)
                 manifest = data_dir / "cron-jobs.json"
-                self.assertTrue(manifest.exists())
+                self.assertFalse(manifest.exists())
 
                 # Built-in tools become available before the first session starts
                 ready[0] = True
