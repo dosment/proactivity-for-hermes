@@ -14,6 +14,7 @@ never be cited as verified source evidence.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -182,14 +183,42 @@ def read_recent_live_context(
                 pass
 
 
+def _parse_routable_origin(raw: Any) -> Optional[dict[str, Any]]:
+    """Return a routable gateway origin dict, or None if invalid/non-routable."""
+    if isinstance(raw, dict):
+        data = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    if not isinstance(data, dict):
+        return None
+    platform = str(data.get("platform") or "").strip().lower()
+    chat_id = str(data.get("chat_id") or "").strip()
+    if not platform or platform in ("cron", "cli") or not chat_id:
+        return None
+    return data
+
+
 def find_most_recent_live_session(
     state_db_path: Optional[Path],
     *,
     window_hours: float = DEFAULT_RECENT_CHAT_HOURS,
     now: Optional[float] = None,
+    require_routable: bool = True,
 ) -> Optional[dict[str, Any]]:
     """Return metadata for the single most recent non-cron, non-hidden
     conversation in Hermes's state.db (`?mode=ro`) within *window_hours*.
+
+    When *require_routable* is True (default), skips sessions that lack both
+    a gateway ``session_key`` and a routable ``origin_json`` so callers never
+    pass a raw ``sessions.id`` where Hermes expects a routing key.
 
     Returns None when unavailable, empty, or outside the time window.
     """
@@ -222,24 +251,39 @@ def find_most_recent_live_session(
         hidden_clause = " AND COALESCE(hidden, 0) = 0" \
             if "hidden" in s_cols else ""
         chat_col = "chat_id" if "chat_id" in s_cols else "'' AS chat_id"
+        key_col = "session_key" if "session_key" in s_cols \
+            else "'' AS session_key"
+        origin_col = "origin_json" if "origin_json" in s_cols \
+            else "'' AS origin_json"
         row = conn.execute(
-            f"SELECT id, source, {chat_col}, {ts_expr} AS activity_ts"
+            f"SELECT id, source, {chat_col}, {key_col}, {origin_col},"
+            f" {ts_expr} AS activity_ts"
             " FROM sessions"
             " WHERE lower(COALESCE(source, '')) != 'cron'"
             "   AND id NOT LIKE 'cron_%'"
             f"{hidden_clause}"
             " ORDER BY activity_ts DESC"
-            " LIMIT 5",
+            " LIMIT 25",
         ).fetchall()
         for r in row:
             act_ts = _parse_ts(r["activity_ts"])
             if act_ts is None or act_ts < cutoff or act_ts > now_ts + 300.0:
+                continue
+            session_key = str(r["session_key"] or "").strip()
+            if session_key.startswith("cron_"):
+                session_key = ""
+            origin = _parse_routable_origin(r["origin_json"])
+            if require_routable and not session_key and origin is None:
                 continue
             out: dict[str, Any] = {
                 "session_id": str(r["id"]),
                 "source": str(r["source"] or ""),
                 "last_activity_ts": act_ts,
             }
+            if session_key:
+                out["session_key"] = session_key
+            if origin is not None:
+                out["origin"] = origin
             chat_id = str(r["chat_id"] or "").strip()
             if chat_id:
                 out["chat_id"] = chat_id

@@ -26,17 +26,24 @@ class _FakeCtx:
         return self.inject_result
 
 
-def _make_hermes_state_db(path: Path, sessions: list[tuple[str, str, float, int]]):
+def _make_hermes_state_db(path: Path, sessions: list[tuple]):
     conn = sqlite3.connect(str(path))
     conn.execute(
         "CREATE TABLE sessions ("
-        "id TEXT PRIMARY KEY, source TEXT, last_activity_at REAL, hidden INTEGER"
+        "id TEXT PRIMARY KEY, source TEXT, last_activity_at REAL, hidden INTEGER,"
+        " session_key TEXT, origin_json TEXT"
         ")"
     )
+    normalized = []
+    for row in sessions:
+        sid, source, ts, hidden = row[:4]
+        session_key = row[4] if len(row) > 4 else None
+        origin_json = row[5] if len(row) > 5 else None
+        normalized.append((sid, source, ts, hidden, session_key, origin_json))
     conn.executemany(
-        "INSERT INTO sessions (id, source, last_activity_at, hidden) "
-        "VALUES (?, ?, ?, ?)",
-        sessions,
+        "INSERT INTO sessions (id, source, last_activity_at, hidden, "
+        "session_key, origin_json) VALUES (?, ?, ?, ?, ?, ?)",
+        normalized,
     )
     conn.commit()
     conn.close()
@@ -90,24 +97,30 @@ class ActiveChatRouteTests(unittest.TestCase):
             self.assertIn("active_chat_ready", prompt)
             self.assertIn("proactivity_deliver_active_chat", prompt)
 
-    def test_find_most_recent_live_session_skips_cron_and_stale(self):
+    def test_find_most_recent_live_session_skips_cron_unrouted_and_stale(self):
         now = time.time()
         _make_hermes_state_db(self.hermes_db, [
-            ("cron_1", "cron", now - 60, 0),
-            ("sess_hidden", "slack", now - 120, 1),
-            ("sess_recent", "slack", now - 300, 0),
-            ("sess_old", "slack", now - 5 * 3600, 0),
+            ("cron_1", "cron", now - 60, 0, "agent:main:cron:1", None),
+            ("sess_cli", "cli", now - 90, 0, None, None),
+            ("sess_hidden", "slack", now - 120, 1,
+             "agent:main:slack:dm:T1:D1", None),
+            ("20261228_120000_abcd1234", "slack", now - 300, 0,
+             "agent:main:slack:dm:T1:D2", None),
+            ("sess_old", "slack", now - 5 * 3600, 0,
+             "agent:main:slack:dm:T1:D3", None),
         ])
         found = find_most_recent_live_session(
             self.hermes_db, window_hours=3.0, now=now)
         self.assertIsNotNone(found)
-        self.assertEqual(found["session_id"], "sess_recent")
+        self.assertEqual(found["session_id"], "20261228_120000_abcd1234")
+        self.assertEqual(found["session_key"], "agent:main:slack:dm:T1:D2")
         self.assertEqual(found["source"], "slack")
 
-    def test_submit_and_deliver_active_chat_success(self):
+    def test_submit_and_deliver_active_chat_uses_session_key(self):
         now = time.time()
         _make_hermes_state_db(self.hermes_db, [
-            ("sess_live_42", "telegram", now - 120, 0),
+            ("20261228_120000_abcd1234", "telegram", now - 120, 0,
+             "agent:main:telegram:dm:42", None),
         ])
         rt, ctx = self._runtime(route="active_chat", inject_result=True)
         try:
@@ -125,7 +138,10 @@ class ActiveChatRouteTests(unittest.TestCase):
                 }],
             }))
             self.assertTrue(report.get("active_chat_ready"))
-            self.assertEqual(report.get("active_chat_session_id"), "sess_live_42")
+            self.assertEqual(
+                report.get("active_chat_session_id"), "20261228_120000_abcd1234")
+            self.assertEqual(
+                report.get("active_chat_session_key"), "agent:main:telegram:dm:42")
             self.assertIn("proactivity_deliver_active_chat", report["instruction"])
 
             res = json.loads(rt.tool_deliver_active_chat({
@@ -133,19 +149,95 @@ class ActiveChatRouteTests(unittest.TestCase):
                 "message": "Quick heads-up — your lease renewal task is still open.",
             }))
             self.assertTrue(res["injected"])
-            self.assertEqual(res["session_id"], "sess_live_42")
+            self.assertEqual(res["session_id"], "20261228_120000_abcd1234")
+            self.assertEqual(res["session_key"], "agent:main:telegram:dm:42")
             self.assertEqual(len(ctx.injected), 1)
             text, kwargs = ctx.injected[0]
             self.assertIn("lease renewal task is still open", text)
-            self.assertEqual(kwargs.get("session_key"), "sess_live_42")
+            self.assertEqual(kwargs.get("session_key"), "agent:main:telegram:dm:42")
             self.assertEqual(kwargs.get("role"), "user")
         finally:
             rt.close()
 
+    def test_origin_only_session_injects_via_origin(self):
+        now = time.time()
+        origin = {
+            "platform": "slack",
+            "chat_id": "D999",
+            "chat_type": "dm",
+            "scope_id": "T123",
+        }
+        _make_hermes_state_db(self.hermes_db, [
+            ("20261228_120500_efgh5678", "slack", now - 60, 0,
+             None, json.dumps(origin)),
+        ])
+        rt, ctx = self._runtime(route="active_chat", inject_result=True)
+        try:
+            res = json.loads(rt.tool_deliver_active_chat({
+                "report_id": "rep-origin",
+                "message": "Quick origin-routed check-in.",
+            }))
+            self.assertTrue(res["injected"])
+            self.assertEqual(res["origin"], origin)
+            self.assertEqual(len(ctx.injected), 1)
+            _text, kwargs = ctx.injected[0]
+            self.assertEqual(kwargs.get("origin"), origin)
+            self.assertNotIn("session_key", kwargs)
+        finally:
+            rt.close()
+
+    def test_unrouted_only_sessions_fall_back_without_injecting(self):
+        now = time.time()
+        _make_hermes_state_db(self.hermes_db, [
+            ("sess_cli_only", "cli", now - 60, 0, None, None),
+        ])
+        rt, ctx = self._runtime(route="active_chat", inject_result=True)
+        try:
+            rt.tool_upsert_task({"id": "t9", "title": "Check report", "status": "open"})
+            brief = json.loads(rt.tool_collect_brief({"window": "morning"}))
+            report = json.loads(rt.tool_submit_candidates({
+                "window": "morning",
+                "brief_id": brief["brief_id"],
+                "delivery_mode": "final_response",
+                "candidates": [{
+                    "kind": "information",
+                    "summary": "Report task is open.",
+                    "evidence": [{"source": "tasks", "source_id": "t9"}],
+                }],
+            }))
+            self.assertFalse(report.get("active_chat_ready", False))
+            res = json.loads(rt.tool_deliver_active_chat({
+                "report_id": report["report_id"],
+                "message": "Should fall back.",
+            }))
+            self.assertFalse(res["injected"])
+            self.assertEqual(ctx.injected, [])
+        finally:
+            rt.close()
+
+    def test_legacy_sessions_table_without_routing_columns_falls_back(self):
+        now = time.time()
+        conn = sqlite3.connect(str(self.hermes_db))
+        conn.execute(
+            "CREATE TABLE sessions ("
+            "id TEXT PRIMARY KEY, source TEXT, last_activity_at REAL, hidden INTEGER"
+            ")"
+        )
+        conn.execute(
+            "INSERT INTO sessions VALUES (?, ?, ?, ?)",
+            ("legacy_id_1", "slack", now - 60, 0),
+        )
+        conn.commit()
+        conn.close()
+        self.assertIsNone(
+            find_most_recent_live_session(self.hermes_db, window_hours=3.0, now=now)
+        )
+
     def test_deliver_active_chat_falls_back_when_refused(self):
         now = time.time()
         _make_hermes_state_db(self.hermes_db, [
-            ("sess_live_99", "slack", now - 60, 0),
+            ("sess_live_99", "slack", now - 60, 0,
+             "agent:main:slack:dm:T1:D99", None),
         ])
         rt, ctx = self._runtime(route="active_chat", inject_result=False)
         try:
@@ -155,13 +247,18 @@ class ActiveChatRouteTests(unittest.TestCase):
             }))
             self.assertFalse(res["injected"])
             self.assertEqual(len(ctx.injected), 1)
+            self.assertEqual(
+                ctx.injected[0][1].get("session_key"),
+                "agent:main:slack:dm:T1:D99",
+            )
         finally:
             rt.close()
 
     def test_home_route_never_sets_active_chat_ready(self):
         now = time.time()
         _make_hermes_state_db(self.hermes_db, [
-            ("sess_live_1", "slack", now - 60, 0),
+            ("sess_live_1", "slack", now - 60, 0,
+             "agent:main:slack:dm:T1:D1", None),
         ])
         rt, _ctx = self._runtime(route="home")
         try:
@@ -181,19 +278,39 @@ class ActiveChatRouteTests(unittest.TestCase):
         finally:
             rt.close()
 
-    def test_lookbacks_fallback_when_hermes_db_missing(self):
+    def test_lookbacks_fallback_requires_routable_session_key_or_origin(self):
         rt, ctx = self._runtime(route="active_chat", inject_result=True)
         try:
+            # Raw session_id only must NOT be passed as session_key.
             rt.state.record_session_end(
-                "sess_hook_7", time.time() - 60,
+                "sess_hook_unrouted", time.time() - 60,
                 {"platform": "slack", "chat_id": "C999"})
+            res_unrouted = json.loads(rt.tool_deliver_active_chat({
+                "report_id": "rep-2a",
+                "message": "Should not inject raw session_id.",
+            }))
+            self.assertFalse(res_unrouted["injected"])
+            self.assertEqual(ctx.injected, [])
+
+            # When context carries session_key, fallback injects by session_key.
+            rt.state.record_session_end(
+                "sess_hook_7", time.time() - 30,
+                {
+                    "platform": "slack",
+                    "chat_id": "C999",
+                    "session_key": "agent:main:slack:group:T1:C999",
+                })
             res = json.loads(rt.tool_deliver_active_chat({
-                "report_id": "rep-2",
+                "report_id": "rep-2b",
                 "message": "Heads-up from look.",
             }))
             self.assertTrue(res["injected"])
             self.assertEqual(res["session_id"], "sess_hook_7")
-            self.assertEqual(ctx.injected[0][1].get("session_key"), "sess_hook_7")
+            self.assertEqual(res["session_key"], "agent:main:slack:group:T1:C999")
+            self.assertEqual(
+                ctx.injected[0][1].get("session_key"),
+                "agent:main:slack:group:T1:C999",
+            )
         finally:
             rt.close()
 
