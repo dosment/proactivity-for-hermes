@@ -561,6 +561,251 @@ class Issue84HostJobsAdapterTests(unittest.TestCase):
             finally:
                 rt_in.close()
 
+    def _framed_agent_archive(self, name: str, jid: str, run_time: str,
+                              prompt: str, response: str) -> str:
+        return (
+            f"# Cron Job: {name}\n\n"
+            f"**Job ID:** {jid}\n"
+            f"**Run Time:** {run_time}\n"
+            f"**Schedule:** 0 * * * *\n\n"
+            f"**Prompt Characters:** {len(prompt)}\n"
+            f"## Prompt\n\n"
+            f"{prompt}\n\n"
+            f"**Response Characters:** {len(response)}\n"
+            f"## Response\n\n"
+            f"{response}\n"
+        )
+
+    def test_silent_and_no_change_archives_emit_no_items(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            cron_dir = self._setup_cron_dir(
+                Path(tmp),
+                jobs=[
+                    {"id": "j-empty", "name": "cleanup-sweep", "enabled": True,
+                     "schedule": "0 * * * *", "deliver": "local"},
+                    {"id": "j-gate", "name": "gate-check", "enabled": True,
+                     "schedule": "0 * * * *", "deliver": "local"},
+                    {"id": "j-mon", "name": "page-monitor", "enabled": True,
+                     "schedule": "0 * * * *", "deliver": "local"},
+                ],
+                outputs={
+                    "j-empty": [
+                        ("2026-12-16_01-00-00.md",
+                         "# Cron Job: cleanup-sweep\n\n**Job ID:** j-empty\n"
+                         "**Run Time:** 2026-12-16 01:00:00\n"
+                         "**Mode:** no_agent (script)\n"
+                         "**Status:** silent (empty output)\n",
+                         now - 7200),
+                        ("2026-12-16_02-00-00.md",
+                         "# Cron Job: cleanup-sweep\n\n**Job ID:** j-empty\n"
+                         "**Run Time:** 2026-12-16 02:00:00\n"
+                         "**Mode:** no_agent (script)\n"
+                         "**Status:** silent (empty output)\n",
+                         now - 3600),
+                    ],
+                    "j-gate": [
+                        ("2026-12-16_01-00-00.md",
+                         "# Cron Job: gate-check\n\n**Job ID:** j-gate\n"
+                         "**Run Time:** 2026-12-16 01:00:00\n"
+                         "**Mode:** no_agent (script)\n"
+                         "**Status:** silent (wakeAgent=false)\n",
+                         now - 7200),
+                        ("2026-12-16_02-00-00.md",
+                         "# Cron Job: gate-check\n\n**Job ID:** j-gate\n"
+                         "**Run Time:** 2026-12-16 02:00:00\n"
+                         "**Mode:** no_agent (script)\n"
+                         "**Status:** silent (wakeAgent=false)\n",
+                         now - 3600),
+                    ],
+                    "j-mon": [
+                        ("2026-12-16_01-00-00.md",
+                         "# Cron Job: page-monitor\n\n**Job ID:** j-mon\n"
+                         "**Run Time:** 2026-12-16 01:00:00\n"
+                         "**Mode:** monitor\n"
+                         "**Status:** no_change (agent run suppressed)\n",
+                         now - 7200),
+                        ("2026-12-16_02-00-00.md",
+                         "# Cron Job: page-monitor\n\n**Job ID:** j-mon\n"
+                         "**Run Time:** 2026-12-16 02:00:00\n"
+                         "**Mode:** monitor\n"
+                         "**Status:** no_change (agent run suppressed)\n",
+                         now - 3600),
+                    ],
+                },
+            )
+            adapter = HostJobsAdapter({"_now_fn": lambda: now},
+                                      cron_dir=cron_dir)
+            self.assertEqual(adapter.poll(0.0), [])
+
+    def test_framed_agent_archive_with_long_prompt_extracts_response(self):
+        now = 1_800_000_000.0
+        long_prompt = (
+            "Instructions mentioning ## Response and Status: silent in prose.\n"
+            + ("filler guidance line for testing prompt length.\n" * 260)
+        )
+        self.assertGreater(len(long_prompt), 10_000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cron_dir = self._setup_cron_dir(
+                Path(tmp),
+                jobs=[
+                    {"id": "j-sil", "name": "quiet-agent", "enabled": True,
+                     "schedule": "0 * * * *", "deliver": "local"},
+                    {"id": "j-var", "name": "varying-agent", "enabled": True,
+                     "schedule": "0 * * * *", "deliver": "local"},
+                    {"id": "j-rep", "name": "repeating-agent", "enabled": True,
+                     "schedule": "0 * * * *", "deliver": "local"},
+                ],
+                outputs={
+                    "j-sil": [
+                        ("2026-12-16_01-00-00.md",
+                         self._framed_agent_archive(
+                             "quiet-agent", "j-sil", "2026-12-16 01:00:00",
+                             long_prompt, "[SILENT]"),
+                         now - 7200),
+                        ("2026-12-16_02-00-00.md",
+                         self._framed_agent_archive(
+                             "quiet-agent", "j-sil", "2026-12-16 02:00:00",
+                             long_prompt, "[SILENT] nothing new"),
+                         now - 3600),
+                    ],
+                    "j-var": [
+                        ("2026-12-16_01-00-00.md",
+                         self._framed_agent_archive(
+                             "varying-agent", "j-var", "2026-12-16 01:00:00",
+                             long_prompt, "Finding alpha detected."),
+                         now - 7200),
+                        ("2026-12-16_02-00-00.md",
+                         self._framed_agent_archive(
+                             "varying-agent", "j-var", "2026-12-16 02:00:00",
+                             long_prompt, "Finding beta detected."),
+                         now - 3600),
+                    ],
+                    "j-rep": [
+                        ("2026-12-16_01-00-00.md",
+                         self._framed_agent_archive(
+                             "repeating-agent", "j-rep", "2026-12-16 01:00:00",
+                             long_prompt,
+                             "2 records still missing owner assignment."),
+                         now - 7200),
+                        ("2026-12-16_02-00-00.md",
+                         self._framed_agent_archive(
+                             "repeating-agent", "j-rep", "2026-12-16 02:00:00",
+                             long_prompt,
+                             "2 records still missing owner assignment."),
+                         now - 3600),
+                    ],
+                },
+            )
+            adapter = HostJobsAdapter({"_now_fn": lambda: now},
+                                      cron_dir=cron_dir)
+            items = adapter.poll(0.0)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].source_id, "job:j-rep:repeated_finding")
+            self.assertEqual(
+                items[0].payload["output_excerpt"],
+                "2 records still missing owner assignment.",
+            )
+
+    def test_silent_archive_breaks_repeated_finding_streak(self):
+        now = 1_800_000_000.0
+        silent_doc = (
+            "# Cron Job: check\n\n**Job ID:** j-brk\n"
+            "**Run Time:** 2026-12-16 03:00:00\n"
+            "**Mode:** no_agent (script)\n"
+            "**Status:** silent (empty output)\n"
+        )
+        finding_doc = (
+            "# Cron Job: check\n\n**Job ID:** j-brk\n"
+            "**Run Time:** 2026-12-16 01:00:00\n"
+            "**Mode:** no_agent (script)\n\n---\n\n"
+            "Disk threshold exceeded on worker-1.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: two findings followed by a newer silent run.
+            cron_dir = self._setup_cron_dir(
+                Path(tmp),
+                jobs=[{"id": "j-brk", "name": "check", "enabled": True,
+                       "schedule": "0 * * * *", "deliver": "local"}],
+                outputs={
+                    "j-brk": [
+                        ("2026-12-16_01-00-00.md", finding_doc, now - 7200),
+                        ("2026-12-16_02-00-00.md", finding_doc, now - 3600),
+                        ("2026-12-16_03-00-00.md", silent_doc, now - 600),
+                    ],
+                },
+            )
+            adapter = HostJobsAdapter({"_now_fn": lambda: now},
+                                      cron_dir=cron_dir)
+            self.assertEqual(adapter.poll(0.0), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 2: finding -> silent -> finding does not form a streak.
+            cron_dir = self._setup_cron_dir(
+                Path(tmp),
+                jobs=[{"id": "j-brk", "name": "check", "enabled": True,
+                       "schedule": "0 * * * *", "deliver": "local"}],
+                outputs={
+                    "j-brk": [
+                        ("2026-12-16_01-00-00.md", finding_doc, now - 7200),
+                        ("2026-12-16_02-00-00.md", silent_doc, now - 3600),
+                        ("2026-12-16_03-00-00.md", finding_doc, now - 600),
+                    ],
+                },
+            )
+            adapter = HostJobsAdapter({"_now_fn": lambda: now},
+                                      cron_dir=cron_dir)
+            self.assertEqual(adapter.poll(0.0), [])
+
+    def test_non_silent_script_archive_body_mentioning_status_silent_still_emits(self):
+        now = 1_800_000_000.0
+        body = "Parser note: saw Status: silent in payload, 1 job still stuck."
+        doc = (
+            "# Cron Job: queue-audit\n\n**Job ID:** j-scr\n"
+            "**Run Time:** 2026-12-16 01:00:00\n"
+            "**Mode:** no_agent (script)\n\n---\n\n"
+            f"{body}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cron_dir = self._setup_cron_dir(
+                Path(tmp),
+                jobs=[{"id": "j-scr", "name": "queue-audit", "enabled": True,
+                       "schedule": "0 * * * *", "deliver": "local"}],
+                outputs={
+                    "j-scr": [
+                        ("2026-12-16_01-00-00.md", doc, now - 7200),
+                        ("2026-12-16_02-00-00.md", doc, now - 3600),
+                    ],
+                },
+            )
+            adapter = HostJobsAdapter({"_now_fn": lambda: now},
+                                      cron_dir=cron_dir)
+            items = adapter.poll(0.0)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].source_id, "job:j-scr:repeated_finding")
+            self.assertEqual(items[0].payload["output_excerpt"], body)
+
+    def test_last_run_silent_flag_suppresses_repeated_finding(self):
+        now = 1_800_000_000.0
+        finding = "2 records still missing owner assignment."
+        with tempfile.TemporaryDirectory() as tmp:
+            cron_dir = self._setup_cron_dir(
+                Path(tmp),
+                jobs=[{"id": "j-flag", "name": "owner-audit", "enabled": True,
+                       "schedule": "0 * * * *", "deliver": "local",
+                       "last_run_silent": True}],
+                outputs={
+                    "j-flag": [
+                        ("2026-12-16_01-00-00.md", finding, now - 7200),
+                        ("2026-12-16_02-00-00.md", finding, now - 3600),
+                    ],
+                },
+            )
+            adapter = HostJobsAdapter({"_now_fn": lambda: now},
+                                      cron_dir=cron_dir)
+            self.assertEqual(adapter.poll(0.0), [])
+
 
 class Issue85SystemPromptSectionTests(unittest.TestCase):
     def test_registers_prompt_section_and_skips_cron_off_and_paused(self):
