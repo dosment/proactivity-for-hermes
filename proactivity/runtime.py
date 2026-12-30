@@ -1015,12 +1015,13 @@ class PluginRuntime:
         """Record the user's decision on a parked action.
 
         Transitions are strict (issue #20) and atomic in SQL (issue
-        #31): approve and decline only from "pending", done and failed
-        only from "approved". Because the UPDATE guards on the expected
-        prior status, concurrent callers across threads or processes
-        (gateway and CLI) cannot both win an approval and double-execute
-        a consequential action. On approval the stored evidence is
-        re-verified first; a stale action stays pending and says why.
+        #31): approve, decline, and resolved only from "pending", done
+        and failed only from "approved" or "running". Because the UPDATE
+        guards on the expected prior status, concurrent callers across
+        threads or processes (gateway and CLI) cannot both win an
+        approval and double-execute a consequential action. On approval
+        the stored evidence is re-verified first; a stale action stays
+        pending and says why.
         """
         pending_id = int(params["id"])
         decision = str(params["decision"])
@@ -1043,7 +1044,12 @@ class PluginRuntime:
                     "error": f"action #{pending_id} was not approved: "
                              f"{problem}",
                     "status": status,
-                    "evidence_stale": True})
+                    "evidence_stale": True,
+                    "hint": (
+                        "If this issue was already handled outside this "
+                        "action, close the pending row with "
+                        "decision='resolved' (or 'decline' to drop it)."
+                    )})
             if not self.state.transition_pending_status(
                     pending_id, "pending", "approved"):
                 current = self.state.get_pending(pending_id)
@@ -1089,6 +1095,16 @@ class PluginRuntime:
                              f"it is already {cur_status}",
                     "status": cur_status})
             return _json({"id": pending_id, "status": "declined"})
+        if decision == "resolved":
+            if not self.state.transition_pending_status(
+                    pending_id, "pending", "resolved"):
+                current = self.state.get_pending(pending_id)
+                cur_status = current["status"] if current else status
+                return _json({
+                    "error": f"cannot mark action #{pending_id} resolved: "
+                             f"it is already {cur_status}",
+                    "status": cur_status})
+            return _json({"id": pending_id, "status": "resolved"})
         if decision in ("done", "failed"):
             # Accept completion from either 'running' (claimed) or
             # 'approved' (direct single-session execution).
@@ -1576,6 +1592,11 @@ class PluginRuntime:
                     return _json({"error": "Usage: /proactivity decline <id>"})
                 return self.tool_resolve_pending(
                     {"id": int(rest.strip()), "decision": "decline"})
+            if cmd == "resolved":
+                if not rest.strip().isdigit():
+                    return _json({"error": "Usage: /proactivity resolved <id>"})
+                return self.tool_resolve_pending(
+                    {"id": int(rest.strip()), "decision": "resolved"})
             if cmd == "deadline":
                 dl_parts = rest.strip().split(maxsplit=1)
                 if len(dl_parts) != 2 or not dl_parts[0].isdigit():

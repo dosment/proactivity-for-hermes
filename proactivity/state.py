@@ -505,7 +505,7 @@ class StateStore:
 
     def set_pending_status(self, pending_id: int, status: str) -> None:
         decided = time.time() \
-            if status in ("approved", "declined", "failed", "expired") \
+            if status in ("approved", "declined", "resolved", "failed", "expired") \
             else None
         with self._lock:
             self._conn.execute(
@@ -523,7 +523,7 @@ class StateStore:
         (issue #31): closes both multi-thread and cross-process
         (gateway + CLI) check-then-set races."""
         decided = time.time() \
-            if new_status in ("approved", "declined", "failed", "expired") \
+            if new_status in ("approved", "declined", "resolved", "failed", "expired") \
             else None
         with self._lock:
             cur = self._conn.execute(
