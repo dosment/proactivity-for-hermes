@@ -135,7 +135,7 @@ def register(ctx):
             "slash-approved actions awaiting execution.",
             {"status": {"type": "string",
                         "enum": ["pending", "approved", "running",
-                                 "declined", "done", "failed",
+                                 "declined", "resolved", "done", "failed",
                                  "expired"]}},
             [], wrap(runtime.tool_list_pending)),
         _tool(
@@ -143,15 +143,17 @@ def register(ctx):
             "Record the user's decision, deadline, or execution transition "
             "on a pending action: approve (re-verifies evidence, returns the "
             "action payload), claim (atomically moves approved -> running so "
-            "concurrent sessions cannot execute twice), decline, set_deadline "
-            "(stores or clears a user-requested reminder deadline on a "
-            "pending row via `deadline`: ISO date/time or 'off'), done, or "
-            "failed. Transitions are strict and atomic: approve/decline/"
-            "set_deadline from pending, claim from approved, done/failed "
-            "from running or approved.",
+            "concurrent sessions cannot execute twice), decline, resolved "
+            "(closes a pending action whose underlying issue was already "
+            "handled externally without executing it or recording a decline), "
+            "set_deadline (stores or clears a user-requested reminder "
+            "deadline on a pending row via `deadline`: ISO date/time or "
+            "'off'), done, or failed. Transitions are strict and atomic: "
+            "approve/decline/resolved/set_deadline from pending, claim from "
+            "approved, done/failed from running or approved.",
             {"id": {"type": "integer"},
              "decision": {"type": "string",
-                          "enum": ["approve", "claim", "decline",
+                          "enum": ["approve", "claim", "decline", "resolved",
                                    "set_deadline", "done", "failed"]},
              "deadline": {"type": "string"}},
             ["id", "decision"], wrap(runtime.tool_resolve_pending)),

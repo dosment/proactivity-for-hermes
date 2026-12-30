@@ -553,6 +553,51 @@ class PendingTransitionTests(unittest.TestCase):
         self.assertEqual(
             self.state.get_pending(self.pid)["status"], "pending")
 
+    def test_resolved_closes_pending_when_evidence_gone(self):
+        self.tasks._write([])
+        approve_out = self._resolve("approve")
+        self.assertTrue(approve_out.get("evidence_stale"))
+        self.assertIn("resolved", approve_out.get("hint", ""))
+        self.assertIn("error", self._resolve("done"))
+
+        res = self._resolve("resolved")
+        self.assertEqual(res, {"id": self.pid, "status": "resolved"})
+        row = self.state.get_pending(self.pid)
+        self.assertEqual(row["status"], "resolved")
+        self.assertIsNotNone(row["decided_ts"])
+        self.assertEqual(self.state.list_pending("pending"), [])
+        self.assertEqual(
+            [r["id"] for r in self.state.list_pending("resolved")],
+            [self.pid],
+        )
+
+    def test_resolved_rejects_non_pending_status(self):
+        self._resolve("approve")
+        out = self._resolve("resolved")
+        self.assertIn("error", out)
+        self.assertEqual(
+            self.state.get_pending(self.pid)["status"], "approved")
+
+        pid2 = self.state.add_pending(
+            "send_message", "Already resolved test",
+            {"category": "send_message", "description": "Send it"},
+            evidence=[{"source": "tasks", "source_id": "a1"}])
+        self.assertEqual(self._resolve("resolved", pid=pid2)["status"],
+                         "resolved")
+        out2 = self._resolve("resolved", pid=pid2)
+        self.assertIn("error", out2)
+        self.assertEqual(
+            self.state.get_pending(pid2)["status"], "resolved")
+
+    def test_slash_resolved_command(self):
+        bad = json.loads(self.runtime.command_proactivity("resolved nope"))
+        self.assertIn("error", bad)
+        out = json.loads(
+            self.runtime.command_proactivity(f"resolved {self.pid}"))
+        self.assertEqual(out, {"id": self.pid, "status": "resolved"})
+        self.assertEqual(
+            self.state.get_pending(self.pid)["status"], "resolved")
+
 
 # ---------------------------------------------------------------- #10, #22
 

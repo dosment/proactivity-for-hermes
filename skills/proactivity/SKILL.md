@@ -315,7 +315,10 @@ summaries:
   options before calling `proactivity_resolve_pending`.
 Approval re-verifies the action's evidence first: if the underlying fact
 changed or vanished, the approval is refused and the action stays
-pending; relay the reason to the user rather than working around it.
+pending; relay the reason to the user rather than working around it. If
+the user already handled the issue (or approval is refused with
+`evidence_stale` because the finding is gone), close the parked row
+with `decision: "resolved"` instead of `decline`.
 On a successful approve the tool returns the action payload: execute
 it with your own tools, then call again with decision `done` (or
 `failed` if execution fails).
