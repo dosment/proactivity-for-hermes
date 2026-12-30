@@ -35,6 +35,8 @@ DEFAULT_MIN_REPEATED_FINDINGS = 2
 DEFAULT_STALE_DAYS = 7.0
 DEFAULT_OUTPUT_HISTORY = 5
 MAX_OUTPUT_READ_BYTES = 8192
+MAX_ARCHIVE_SCAN_BYTES = 262_144
+MAX_ARCHIVE_TAIL_BYTES = 16_384
 MAX_EXCERPT_CHARS = 500
 MAX_ERROR_CHARS = 200
 
@@ -49,9 +51,120 @@ _VOLATILE_RE = re.compile(
 )
 
 _QUIET_OUTPUT_RE = re.compile(
-    r"^(?:\[silent\]|no\s+changes?|all\s+clear|nothing\s+new|ok|healthy)\.?$",
+    r"^(?:\[silent\]|silent|no[_\s]reply|no\s+changes?|all\s+clear|nothing\s+new|ok|healthy)\.?$",
     re.IGNORECASE,
 )
+
+# Hermes cron archive patterns (matching cron/scheduler.py and
+# cron/scheduler_prompt.py).
+_SILENT_HEADER_RE = re.compile(
+    r"^(?:status\s*:\s*(?:silent|no_change)\b|script\s+gate\s+returned\s+`?wakeagent=false`?)",
+    re.IGNORECASE,
+)
+_PROMPT_SECTION_SPLIT_RE = re.compile(r"\n(?:\*\*Prompt Characters:\*\*|## Prompt\b)")
+_PROMPT_FRAME_RE = re.compile(r"(?m)^\*\*Prompt Characters:\*\* (\d+)\n## Prompt\n\n")
+_RESPONSE_FRAME_RE = re.compile(r"\*\*Response Characters:\*\* (\d+)\n## Response\n\n")
+_RESPONSE_HEADING_RE = re.compile(r"(?m)^## Response[ \t]*$")
+_OWN_LINE_SILENCE_RE = re.compile(
+    r"^`*(?:\[silent\]|silent|no[_\s]reply)`*\.?$",
+    re.IGNORECASE,
+)
+_LEADING_SILENT_TOKEN_RE = re.compile(r"^`?\[silent\]`?(?:\s|$)", re.IGNORECASE)
+
+
+def _is_quiet_body(text: str) -> bool:
+    """Return True if an output body represents a quiet/silent run."""
+    stripped = str(text or "").strip()
+    if not stripped:
+        return True
+    if _QUIET_OUTPUT_RE.match(_normalize_text(stripped)):
+        return True
+    if _LEADING_SILENT_TOKEN_RE.match(stripped):
+        return True
+    lines = [ln for ln in stripped.splitlines() if ln.strip()]
+    if _OWN_LINE_SILENCE_RE.match(lines[0].strip()) or _OWN_LINE_SILENCE_RE.match(
+        lines[-1].strip()
+    ):
+        return True
+    return False
+
+
+def _extract_agent_response(archive: str, *, full_archive: bool) -> tuple[bool, str]:
+    """Extract the agent's final response from a Hermes cron archive."""
+    if full_archive:
+        pm = _PROMPT_FRAME_RE.search(archive)
+        if pm is not None:
+            response_start = pm.end() + int(pm.group(1)) + 2
+            rm = _RESPONSE_FRAME_RE.match(archive, response_start)
+            if rm is not None:
+                resp = archive[rm.end() : rm.end() + int(rm.group(1))].strip()
+                return (False, resp[:MAX_OUTPUT_READ_BYTES])
+    matches = list(_RESPONSE_HEADING_RE.finditer(archive))
+    if matches:
+        last = matches[-1]
+        return (False, archive[last.end() :].strip()[:MAX_OUTPUT_READ_BYTES])
+    if full_archive:
+        return (True, "")
+    return (False, archive.strip()[:MAX_OUTPUT_READ_BYTES])
+
+
+def _read_archive_output(path: Path, file_size: int) -> tuple[bool, str]:
+    """Read a cron output file, stripping Hermes archive wrappers.
+
+    Returns ``(is_silent_header, body_text)``.
+    """
+    with path.open("rb") as fh:
+        head_raw = fh.read(MAX_OUTPUT_READ_BYTES)
+    head_text = head_raw.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\r\n", "\n")
+
+    lines = head_text.splitlines()
+    first_nonempty_idx = next(
+        (i for i, ln in enumerate(lines) if ln.strip()), None
+    )
+    if first_nonempty_idx is None:
+        return (True, "")
+    if not lines[first_nonempty_idx].strip().lower().startswith("# cron job:"):
+        return (False, head_text.strip())
+
+    sep_pos = head_text.find("\n---\n")
+    prompt_match = _PROMPT_SECTION_SPLIT_RE.search(head_text)
+    prompt_pos = prompt_match.start() if prompt_match is not None else None
+
+    header_end = len(head_text)
+    if sep_pos != -1:
+        header_end = min(header_end, sep_pos)
+    if prompt_pos is not None:
+        header_end = min(header_end, prompt_pos)
+    header_lines = head_text[:header_end].splitlines()
+    hdr_first_idx = next(
+        (i for i, ln in enumerate(header_lines) if ln.strip()), 0
+    )
+    for line in header_lines[hdr_first_idx + 1 :]:
+        plain = re.sub(r"\*+", "", line).strip()
+        if _SILENT_HEADER_RE.match(plain):
+            return (True, "")
+
+    if sep_pos != -1 and (prompt_pos is None or sep_pos < prompt_pos):
+        return (False, head_text[sep_pos + 5 :].strip())
+
+    if prompt_pos is not None or _RESPONSE_HEADING_RE.search(head_text):
+        if file_size <= MAX_OUTPUT_READ_BYTES:
+            return _extract_agent_response(head_text, full_archive=True)
+        if file_size <= MAX_ARCHIVE_SCAN_BYTES:
+            full_text = (
+                path.read_bytes()
+                .decode("utf-8", errors="replace")
+                .lstrip("\ufeff")
+                .replace("\r\n", "\n")
+            )
+            return _extract_agent_response(full_text, full_archive=True)
+        with path.open("rb") as fh:
+            fh.seek(max(0, file_size - MAX_ARCHIVE_TAIL_BYTES))
+            tail_raw = fh.read(MAX_ARCHIVE_TAIL_BYTES)
+        tail_text = tail_raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        return _extract_agent_response(tail_text, full_archive=False)
+
+    return (False, head_text.strip())
 
 
 def _parse_ts(value: Any) -> Optional[float]:
@@ -158,6 +271,7 @@ class HostJobsAdapter(SourceAdapter):
                 "deliver": str(entry.get("deliver") or "local"),
                 "last_status": str(entry.get("last_status") or "").lower(),
                 "last_error": str(entry.get("last_error") or "").strip(),
+                "last_run_silent": bool(entry.get("last_run_silent")),
                 "last_run_ts": _parse_ts(
                     entry.get("last_run_at") or entry.get("last_run_ts")),
                 "created_ts": _parse_ts(
@@ -254,27 +368,26 @@ class HostJobsAdapter(SourceAdapter):
                     st = child.stat()
                 except OSError:
                     continue
-                files.append((st.st_mtime, child.name, child))
+                files.append((st.st_mtime, child.name, child, st.st_size))
         except OSError:
             return []
         files.sort(key=lambda t: (t[0], t[1]), reverse=True)
         results: list[dict[str, Any]] = []
-        for mtime, fname, path in files[: self.output_history]:
+        for mtime, fname, path, file_size in files[: self.output_history]:
             try:
-                with path.open("rb") as fh:
-                    raw = fh.read(MAX_OUTPUT_READ_BYTES).decode(
-                        "utf-8", errors="replace")
+                is_silent_header, body = _read_archive_output(path, file_size)
             except OSError:
                 continue
-            excerpt = raw.strip()
-            norm = _normalize_text(excerpt)
+            quiet = is_silent_header or _is_quiet_body(body)
+            norm = "" if quiet else _normalize_text(body)
             results.append({
                 "file": fname,
                 "ts": float(mtime),
-                "excerpt": excerpt[:MAX_EXCERPT_CHARS],
+                "excerpt": body[:MAX_EXCERPT_CHARS],
                 "norm": norm,
+                "quiet": quiet,
                 "hash": hashlib.sha256(norm.encode("utf-8")).hexdigest()
-                if norm else "",
+                if (not quiet and norm) else "",
             })
         return results
 
@@ -370,14 +483,16 @@ class HostJobsAdapter(SourceAdapter):
                 ))
 
         # 3. Local-delivery job repeatedly emitting the same finding.
-        if job["deliver"] == "local" or not job["deliver"]:
+        if (job["deliver"] == "local" or not job["deliver"]) and not job.get(
+            "last_run_silent"
+        ):
             outputs = self._read_recent_outputs(jid)
             if len(outputs) >= self.min_repeated_findings:
                 head = outputs[0]
-                if head["hash"] and not _QUIET_OUTPUT_RE.match(head["norm"]):
+                if not head["quiet"] and head["hash"]:
                     matching = [head]
                     for older in outputs[1:]:
-                        if older["hash"] == head["hash"]:
+                        if not older["quiet"] and older["hash"] == head["hash"]:
                             matching.append(older)
                         else:
                             break
