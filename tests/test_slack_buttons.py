@@ -354,6 +354,7 @@ class SlackButtonsEndToEndTests(unittest.TestCase):
 
                     # Two simultaneous Approve clicks from owner -> atomic once.
                     owner_body = {
+                        "team": {"id": "T_WORK"},
                         "user": {"id": "U_OWNER"},
                         "channel": {"id": "C_OPS"},
                         "message": {"ts": posted_ts},
@@ -378,6 +379,10 @@ class SlackButtonsEndToEndTests(unittest.TestCase):
                         ctx.injected[0]["origin"]["platform"], "slack")
                     self.assertEqual(
                         ctx.injected[0]["origin"]["chat_id"], "C_OPS")
+                    self.assertEqual(
+                        ctx.injected[0]["origin"]["chat_type"], "group")
+                    self.assertEqual(
+                        ctx.injected[0]["origin"]["scope_id"], "T_WORK")
                     # Message updated with buttons removed.
                     self.assertGreaterEqual(len(client.updated), 1)
                     for blk in client.updated[0]["blocks"]:
@@ -479,6 +484,67 @@ class SlackButtonsEndToEndTests(unittest.TestCase):
                             pass
 
         asyncio.run(_scenario())
+
+    def test_origin_chat_type_and_scope_id_extraction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, _ctx = self._make_runtime(Path(tmp))
+            try:
+                bridge = rt.slack_buttons
+                # Channel click: chat_type='group', team.id, and thread_ts.
+                ch_body = {"team": {"id": "T_ALPHA"}, "user": {"id": "U1"}}
+                origin_ch = bridge._build_origin(
+                    "C123", "U1", "1700.99",
+                    scope_id=bridge._extract_scope_id(ch_body, "C123"),
+                    is_dm=bridge._is_dm_channel("C123", ch_body),
+                )
+                self.assertEqual(origin_ch, {
+                    "platform": "slack",
+                    "chat_id": "C123",
+                    "chat_type": "group",
+                    "user_id": "U1",
+                    "scope_id": "T_ALPHA",
+                    "thread_id": "1700.99",
+                })
+
+                # DM click with top-level team_id and user.team_id.
+                dm_body_top = {"team_id": "T_BETA", "user": {"id": "U2"}}
+                self.assertEqual(
+                    bridge._extract_scope_id(dm_body_top, "D456"), "T_BETA")
+                self.assertTrue(bridge._is_dm_channel("D456", dm_body_top))
+                dm_body_user = {"user": {"id": "U2", "team_id": "T_GAMMA"}}
+                self.assertEqual(
+                    bridge._extract_scope_id(dm_body_user, "D456"), "T_GAMMA")
+                origin_dm = bridge._build_origin(
+                    "D456", "U2",
+                    scope_id=bridge._extract_scope_id(dm_body_user, "D456"),
+                    is_dm=bridge._is_dm_channel("D456", dm_body_user),
+                )
+                self.assertEqual(origin_dm["chat_type"], "dm")
+                self.assertEqual(origin_dm["scope_id"], "T_GAMMA")
+
+                # Fallback to adapter.scope_id_for_chat when body omits team.
+                bridge._adapter_ref = type(
+                    "A", (),
+                    {"scope_id_for_chat": lambda _self, cid: "T_ADAPTER"
+                     if cid == "C789" else None},
+                )()
+                self.assertEqual(
+                    bridge._extract_scope_id({"user": {"id": "U3"}}, "C789"),
+                    "T_ADAPTER",
+                )
+
+                # MPIM channel (G...) flagged is_mpim=True counts as dm.
+                mpim_body = {"channel": {"id": "G111", "is_mpim": True}}
+                self.assertTrue(bridge._is_dm_channel("G111", mpim_body))
+                self.assertEqual(
+                    bridge._build_origin(
+                        "G111", "U4",
+                        is_dm=bridge._is_dm_channel("G111", mpim_body),
+                    )["chat_type"],
+                    "dm",
+                )
+            finally:
+                rt.close()
 
 
 if __name__ == "__main__":

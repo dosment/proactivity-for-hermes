@@ -443,14 +443,53 @@ class SlackButtonBridge:
             return False
         return True
 
+    def _extract_scope_id(self, body: Optional[dict], channel_id: str) -> str:
+        if isinstance(body, dict):
+            team_obj = body.get("team")
+            if isinstance(team_obj, dict) and team_obj.get("id"):
+                return str(team_obj["id"]).strip()
+            if body.get("team_id"):
+                return str(body["team_id"]).strip()
+            user_obj = body.get("user")
+            if isinstance(user_obj, dict) and user_obj.get("team_id"):
+                return str(user_obj["team_id"]).strip()
+        if self._adapter_ref is not None and channel_id:
+            resolver = getattr(self._adapter_ref, "scope_id_for_chat", None)
+            if callable(resolver):
+                try:
+                    resolved = resolver(channel_id)
+                except Exception:
+                    resolved = None
+                if resolved:
+                    return str(resolved).strip()
+        return ""
+
+    def _is_dm_channel(self, channel_id: str,
+                       body: Optional[dict] = None) -> bool:
+        if channel_id.startswith("D"):
+            return True
+        if isinstance(body, dict):
+            ch = body.get("channel")
+            if isinstance(ch, dict):
+                if ch.get("is_im") or ch.get("is_mpim"):
+                    return True
+                if str(ch.get("type") or "").lower() in ("im", "mpim"):
+                    return True
+        return False
+
     def _build_origin(self, channel_id: str, user_id: str,
-                      thread_ts: str = "") -> dict[str, Any]:
+                      thread_ts: str = "",
+                      scope_id: str = "",
+                      is_dm: Optional[bool] = None) -> dict[str, Any]:
+        dm = channel_id.startswith("D") if is_dm is None else bool(is_dm)
         origin: dict[str, Any] = {
             "platform": "slack",
             "chat_id": channel_id,
-            "chat_type": "dm" if channel_id.startswith("D") else "channel",
+            "chat_type": "dm" if dm else "group",
             "user_id": user_id,
         }
+        if scope_id:
+            origin["scope_id"] = scope_id
         if thread_ts:
             origin["thread_id"] = thread_ts
         return origin
@@ -583,7 +622,11 @@ class SlackButtonBridge:
                     channel_id, message_ts, original_text, status_line)
                 return {"ok": True, "action": "approve", "status": "done"}
 
-            origin = self._build_origin(channel_id, user_id, thread_ts)
+            scope_id = self._extract_scope_id(body, channel_id)
+            is_dm = self._is_dm_channel(channel_id, body)
+            origin = self._build_origin(
+                channel_id, user_id, thread_ts,
+                scope_id=scope_id, is_dm=is_dm)
             injected = self._try_inject_execution(pending_id, summary, origin)
             if injected:
                 status_line = f"*Approved* by {actor} — queued to run."
