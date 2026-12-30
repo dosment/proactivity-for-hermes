@@ -32,6 +32,9 @@ from .state import StateStore
 from .triggers import DeferredCronBackend, ManifestCronBackend, register_triggers
 
 
+CRON_HEALTH_WINDOW_SECONDS = 24 * 3600.0
+
+
 def _json(payload) -> str:
     return json.dumps(payload, indent=2, default=str)
 
@@ -490,10 +493,15 @@ class PluginRuntime:
         return out
 
     def _cron_health_status(self) -> dict:
-        """Cron registration health for status (issues #82, #97): ok when
+        """Cron registration health for status (issues #82, #97, #106): ok when
         dispatched, deferred while awaiting a session that exposes the cron
         management tool, failing once a present cron tool returns an error."""
-        dispatch_failures = self.state.count_run_log(
+        now = time.time()
+        window_seconds = float(CRON_HEALTH_WINDOW_SECONDS)
+        recent_failures = self.state.count_run_log(
+            "cron_dispatch_failed", level="error",
+            since_ts=now - window_seconds)
+        total_failures = self.state.count_run_log(
             "cron_dispatch_failed", level="error")
         if self._cron_needs_retry:
             state = "failing" if self._cron_retry_failures > 0 else "deferred"
@@ -504,7 +512,9 @@ class PluginRuntime:
             "needs_retry": self._cron_needs_retry,
             "retry_failures": self._cron_retry_failures,
             "deferred_attempts": self._cron_deferred_attempts,
-            "dispatch_failures": dispatch_failures,
+            "dispatch_failures": recent_failures,
+            "dispatch_failures_window_hours": int(window_seconds // 3600),
+            "dispatch_failures_total": total_failures,
         }
 
     def tool_collect_brief(self, params: dict) -> str:
