@@ -567,6 +567,8 @@ class PluginRuntime:
                 if active_target is not None:
                     payload["active_chat_ready"] = True
                     payload["active_chat_session_id"] = active_target["session_id"]
+                    if active_target.get("session_key"):
+                        payload["active_chat_session_key"] = active_target["session_key"]
                     payload["instruction"] = (
                         "Compose a short, natural message directly to the "
                         "user in your own voice covering ONLY outreach_items "
@@ -618,6 +620,8 @@ class PluginRuntime:
         if active_target is not None:
             payload["active_chat_ready"] = True
             payload["active_chat_session_id"] = active_target["session_id"]
+            if active_target.get("session_key"):
+                payload["active_chat_session_key"] = active_target["session_key"]
             payload["instruction"] = (
                 "Compose a short, natural message covering ONLY "
                 "outreach_items, then call proactivity_deliver_active_chat("
@@ -639,41 +643,62 @@ class PluginRuntime:
         return _json(payload)
 
     def _find_active_chat_target(self) -> Optional[dict]:
-        """Find the most recent non-cron live session for active_chat delivery."""
+        """Find the most recent routable non-cron live session for active_chat delivery."""
         window = max(0.0, float(self.config.recent_chat_hours))
         if window <= 0:
             return None
         target = find_most_recent_live_session(
-            self.engine.hermes_state_db, window_hours=window)
+            self.engine.hermes_state_db, window_hours=window,
+            require_routable=True)
         if target is not None:
             return target
-        # Fallback to the latest session recorded by hook_session_end.
+        # Fallback to the latest routable session recorded by hook_session_end.
         cutoff = time.time() - window * 3600.0
         try:
-            row = self.state._conn.execute(
+            rows = self.state._conn.execute(
                 "SELECT session_id, ended_ts, context_json FROM lookbacks "
                 "WHERE ended_ts >= ? "
-                "ORDER BY ended_ts DESC LIMIT 1",
+                "ORDER BY ended_ts DESC LIMIT 20",
                 (cutoff,),
-            ).fetchone()
+            ).fetchall()
         except Exception:
             return None
-        if not row:
-            return None
-        sid = str(row[0] or "").strip()
-        if not sid or sid.startswith("cron_"):
-            return None
-        out = {"session_id": sid, "last_activity_ts": float(row[1])}
-        try:
-            ctx_data = json.loads(row[2] or "{}")
-            if isinstance(ctx_data, dict):
-                if ctx_data.get("platform"):
-                    out["source"] = str(ctx_data["platform"])
-                if ctx_data.get("chat_id"):
-                    out["chat_id"] = str(ctx_data["chat_id"])
-        except (TypeError, ValueError):
-            pass
-        return out
+        for row in rows:
+            sid = str(row[0] or "").strip()
+            if not sid or sid.startswith("cron_"):
+                continue
+            try:
+                ctx_data = json.loads(row[2] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(ctx_data, dict):
+                continue
+            session_key = str(ctx_data.get("session_key") or "").strip()
+            if session_key.startswith("cron_"):
+                session_key = ""
+            raw_origin = ctx_data.get("origin")
+            origin = None
+            if isinstance(raw_origin, dict):
+                plat = str(raw_origin.get("platform") or "").strip().lower()
+                cid = str(raw_origin.get("chat_id") or "").strip()
+                if plat and plat not in ("cron", "cli") and cid:
+                    origin = raw_origin
+            if not session_key and origin is None:
+                continue
+            out: dict[str, Any] = {
+                "session_id": sid,
+                "last_activity_ts": float(row[1]),
+            }
+            if session_key:
+                out["session_key"] = session_key
+            if origin is not None:
+                out["origin"] = origin
+            if ctx_data.get("platform"):
+                out["source"] = str(ctx_data["platform"])
+            if ctx_data.get("chat_id"):
+                out["chat_id"] = str(ctx_data["chat_id"])
+            return out
+        return None
 
     def _active_chat_ready_target(self, payload: dict) -> Optional[dict]:
         if self.config.delivery_route != "active_chat" or self.config.dry_run:
@@ -719,35 +744,59 @@ class PluginRuntime:
                 "injected": False,
                 "reason": "no recent active chat found",
             })
-        sid = target["session_id"]
+        session_key = str(target.get("session_key") or "").strip()
+        origin = target.get("origin") if isinstance(target.get("origin"), dict) else None
+        if not session_key and origin is None:
+            return _json({
+                "injected": False,
+                "reason": "no routable active chat target found",
+            })
+        route_label = session_key or (
+            f"{origin.get('platform')}/{origin.get('chat_id')}"
+        )
         framed = (
             "[proactivity check-in ready to share in this chat — relay "
             "naturally without repeating headers or IDs]\n"
             f"{message}"
         )
         try:
-            accepted = bool(inject_fn(framed, role="user", session_key=sid))
+            if session_key:
+                accepted = bool(
+                    inject_fn(framed, role="user", session_key=session_key))
+            else:
+                accepted = bool(
+                    inject_fn(framed, role="user", origin=origin))
         except TypeError:
             try:
-                accepted = bool(inject_fn(framed, session_key=sid))
+                if session_key:
+                    accepted = bool(inject_fn(framed, session_key=session_key))
+                else:
+                    accepted = bool(inject_fn(framed, origin=origin))
             except Exception as exc:
                 self.state.log("warning", "active_chat_inject_failed",
-                               f"report={report_id} session={sid}: {exc}")
+                               f"report={report_id} target={route_label}: {exc}")
                 return _json({"injected": False, "reason": str(exc)})
         except Exception as exc:
             self.state.log("warning", "active_chat_inject_failed",
-                           f"report={report_id} session={sid}: {exc}")
+                           f"report={report_id} target={route_label}: {exc}")
             return _json({"injected": False, "reason": str(exc)})
         if not accepted:
             self.state.log("info", "active_chat_inject_refused",
-                           f"report={report_id} session={sid}")
+                           f"report={report_id} target={route_label}")
             return _json({
                 "injected": False,
                 "reason": "gateway injection refused or unavailable",
             })
         self.state.log("info", "active_chat_injected",
-                       f"report={report_id} session={sid}")
-        return _json({"injected": True, "session_id": sid})
+                       f"report={report_id} target={route_label}")
+        res: dict[str, Any] = {"injected": True}
+        if target.get("session_id"):
+            res["session_id"] = target["session_id"]
+        if session_key:
+            res["session_key"] = session_key
+        elif origin is not None:
+            res["origin"] = origin
+        return _json(res)
 
     def tool_deliver_slack_buttons(self, params: dict) -> str:
         """Queue a composed single-decision outreach message into the
@@ -1664,11 +1713,14 @@ class PluginRuntime:
         if session_id.startswith("cron_") or \
                 str(kwargs.get("platform", "")) == "cron":
             return  # a scheduled look is not a conversation to review
-        context = {}
+        context: dict[str, Any] = {}
         for key in ("platform", "model", "task_id", "user_id",
-                    "chat_id", "transcript_path"):
+                    "chat_id", "transcript_path", "session_key",
+                    "scope_id", "chat_type", "thread_id"):
             if key in kwargs:
                 context[key] = str(kwargs[key])
+        if isinstance(kwargs.get("origin"), dict):
+            context["origin"] = kwargs["origin"]
         self.state.record_session_end(session_id, time.time(), context)
 
 
