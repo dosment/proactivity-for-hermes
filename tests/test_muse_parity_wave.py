@@ -270,6 +270,29 @@ class Issue82CronRetryTests(unittest.TestCase):
             finally:
                 rt.close()
 
+    def test_cron_health_dispatch_failures_uses_recent_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = PluginRuntime(ctx=None, config=Config(data_dir=Path(tmp)))
+            try:
+                old_ts = time.time() - 48 * 3600.0
+                rt.state._conn.execute(
+                    "INSERT INTO run_log (ts, level, event, detail) "
+                    "VALUES (?, 'error', 'cron_dispatch_failed', 'old error')",
+                    (old_ts,),
+                )
+                rt.state._conn.commit()
+                ch = json.loads(rt.tool_status({}))["cron_health"]
+                self.assertEqual(ch["dispatch_failures"], 0)
+                self.assertEqual(ch["dispatch_failures_window_hours"], 24)
+                self.assertEqual(ch["dispatch_failures_total"], 1)
+
+                rt.state.log("error", "cron_dispatch_failed", "recent error")
+                ch2 = json.loads(rt.tool_status({}))["cron_health"]
+                self.assertEqual(ch2["dispatch_failures"], 1)
+                self.assertEqual(ch2["dispatch_failures_total"], 2)
+            finally:
+                rt.close()
+
 
 class Issue83StatusFillerGuardTests(unittest.TestCase):
     def setUp(self):
